@@ -241,6 +241,8 @@ void setup()
     ledStatusOff(); // Turn off Status LED until serial traffic is detected
 
     rtsAssert(); // Signal to external system that we are ready for data
+
+    imuBegin(); // Optional IMU / tilt support. No-op unless COMPILE_IMU is defined (see Imu.ino)
 }
 
 void loop()

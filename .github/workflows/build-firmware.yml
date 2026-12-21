@@ -1,0 +1,85 @@
+name: Build Firmware
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  firmware:
+    name: Firmware (core ${{ matrix.core }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Pinned core, same as upstream SparkFun BlueSMiRF CI. Produces the published artifacts.
+          - core: "2.0.11"
+            targets: all-targets
+            primary: true
+          # Last 2.x core, compile check only for the main firmware
+          - core: "2.0.17"
+            targets: BlueSMiRF-v2
+            primary: false
+    env:
+      ESP32_CORE_VERSION: ${{ matrix.core }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache Arduino core and libraries
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.arduino15
+            ~/Arduino/libraries
+          key: arduino-${{ matrix.core }}-${{ hashFiles('build.sh') }}
+
+      - name: Install arduino-cli
+        uses: arduino/setup-arduino-cli@v2
+
+      - name: Build (${{ matrix.targets }})
+        run: make ${{ matrix.targets }}
+
+      - name: Upload BlueSMiRF-v2 firmware
+        if: matrix.primary
+        uses: actions/upload-artifact@v4
+        with:
+          name: BlueSMiRF-v2-firmware-${{ github.sha }}
+          path: build/BlueSMiRF-v2/
+          if-no-files-found: error
+
+      - name: Upload test sketch binaries
+        if: matrix.primary
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-sketches-${{ github.sha }}
+          path: |
+            build/*/
+            !build/BlueSMiRF-v2/
+          if-no-files-found: error
+
+  web:
+    name: Companion web app
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: ./build.sh web
+
+  devcontainer:
+    name: Codespaces devcontainer
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # Builds .devcontainer/ exactly as Codespaces does (including postCreateCommand), then runs `make` inside it
+      - uses: devcontainers/ci@v0.3
+        with:
+          push: never
+          runCmd: make && ls -l build/BlueSMiRF-v2/

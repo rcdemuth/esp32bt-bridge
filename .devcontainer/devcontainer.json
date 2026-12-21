@@ -1,0 +1,19 @@
+{
+  "name": "esp32bt-bridge firmware builder",
+  "build": { "dockerfile": "Dockerfile" },
+  "features": {
+    "ghcr.io/devcontainers/features/node:1": { "version": "22" }
+  },
+  // Install the pinned ESP32 core + libraries once, when the codespace is created (about 2-3 minutes)
+  "postCreateCommand": "./build.sh --setup",
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "ms-vscode.cpptools",
+        "ms-vscode.makefile-tools"
+      ]
+    }
+  },
+  "hostRequirements": { "cpus": 2, "memory": "4gb" },
+  "remoteUser": "vscode"
+}

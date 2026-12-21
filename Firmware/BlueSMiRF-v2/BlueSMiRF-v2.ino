@@ -33,11 +33,11 @@
     # is seen as a script comment. Anything following a # will be ignored.
 
 
-  Dependencies:
-  * Arduino Core: esp32 v2.0.17
+  Dependencies (pinned in /build.sh; see docs/UPSTREAMS.md):
+  * Arduino Core: esp32 v2.0.11 (as built by upstream SparkFun CI; also compiles on v2.0.17, NOT on v3.x)
   * Libraries:
-    * ESP32-OTA-Pull: v1.0.0
-    * ESP32_BleSerial: v1.0.4
+    * ESP32-OTA-Pull: v1.0.0 (+ ArduinoJson v7.4.2)
+    * ESP32_BleSerial: v2.0.1 (v2 API: polled connect state, see bluetoothUpdate())
     * JC_Button: v2.1.2
 
   Board settings:
@@ -194,9 +194,10 @@ const int ledTaskStackSize = 2000;
 //-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-
 char platformPrefix[12] = "BlueSMiRF"; // Sets the prefix for broadcast names
 uint8_t btMACAddress[6];
-char broadcastName[50]; // The serial string that is broadcast. Ex: 'BlueSMiRF-BC61'
-char broadcastNamePaired[50]; // The serial string that is broadcast when paired. Ex: 'BlueSMiRF-BC61-Paired'
-char broadcastNameConnected[50]; // The serial string that is broadcast once connected to. Ex: 'BlueSMiRF-BC61-Connected'
+// Sized to hold btNickname (50) plus suffixes without truncation; the radio name is later clipped to 29 characters
+char broadcastName[50 + sizeof("-BLE")];           // The serial string that is broadcast. Ex: 'BlueSMiRF-BC61'
+char broadcastNamePaired[sizeof(broadcastName) + sizeof("-Paired")]; // Ex: 'BlueSMiRF-BC61-Paired'
+char broadcastNameConnected[sizeof(broadcastName) + sizeof("-Connected")]; // Ex: 'BlueSMiRF-BC61-Connected'
 
 Settings tempSettings; // Temporary settings used for command processing
 

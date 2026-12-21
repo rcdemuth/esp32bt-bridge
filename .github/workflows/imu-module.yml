@@ -1,0 +1,61 @@
+name: IMU module (host tests + firmware build)
+
+# Builds the optional IMU / tilt module added under Firmware/BlueSMiRF-v2/src/Imu.
+# Kept separate from the main firmware workflows so it does not conflict with them.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'Firmware/BlueSMiRF-v2/**'
+      - 'tools/imu_host_test/**'
+      - '.github/workflows/imu-module.yml'
+  pull_request:
+    paths:
+      - 'Firmware/BlueSMiRF-v2/**'
+      - 'tools/imu_host_test/**'
+      - '.github/workflows/imu-module.yml'
+  workflow_dispatch:
+
+jobs:
+  host-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run IMU host unit tests
+        run: tools/imu_host_test/run.sh
+
+  firmware:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: default (IMU off)
+            flags: ""
+          - name: Hipnuc
+            flags: "-DCOMPILE_IMU -DIMU_TYPE=1"
+          - name: WitMotion
+            flags: "-DCOMPILE_IMU -DIMU_TYPE=2"
+          - name: ST 6-axis
+            flags: "-DCOMPILE_IMU -DIMU_TYPE=3"
+          - name: BNO08x RVC
+            flags: "-DCOMPILE_IMU -DIMU_TYPE=4"
+    name: firmware (${{ matrix.name }})
+    steps:
+      - uses: actions/checkout@v4
+      - uses: arduino/setup-arduino-cli@v2
+      - name: Install ESP32 core 2.0.17 and libraries
+        run: |
+          arduino-cli config init --overwrite --additional-urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli core update-index
+          arduino-cli core install esp32:esp32@2.0.17
+          arduino-cli lib install JC_Button@2.1.2 ESP32_BleSerial@1.0.4 "ESP32-OTA-Pull@1.0.0"
+          sudo apt-get install -y python3-serial
+      - name: Compile
+        run: |
+          arduino-cli compile \
+            --fqbn esp32:esp32:esp32:FlashSize=8M,PSRAM=enabled,PartitionScheme=min_spiffs \
+            --warnings default \
+            --build-property "compiler.cpp.extra_flags=${{ matrix.flags }}" \
+            Firmware/BlueSMiRF-v2

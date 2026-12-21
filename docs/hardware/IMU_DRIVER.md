@@ -15,21 +15,30 @@
 | `Firmware/BlueSMiRF-v2/Imu.ino` | Thin glue: `imuBegin()`, `imuTiltDeg()`, `imuIsLevel()`, `imuFramesDecoded()`, `imuNmeaSetSink()`, `imuNmeaFeed()`. Everything is behind `COMPILE_IMU`; without it `imuBegin()` is an empty function. |
 | `Firmware/BlueSMiRF-v2/BlueSMiRF-v2.ino` | One added line at the end of `setup()`: `imuBegin();` |
 | `tools/imu_host_test/` | Host unit tests (parsers incl. the CEVA datasheet example frame, CRC check value, pole geometry, filter convergence, NMEA splice/checksums, byte-transparent streaming). `tools/imu_host_test/run.sh` |
-| `.github/workflows/imu-module.yml` | Runs the host tests and compiles the firmware with IMU off and with each `IMU_TYPE` (1-4). Separate file so it does not collide with the other CI work. |
+| `.github/workflows/imu-module.yml` | Runs the host tests and builds the firmware with `build.sh` for each `IMU_TYPE` (1-4). The default IMU-off build is already covered by `build-firmware.yml`. |
+| `build.sh` | New optional `EXTRA_CPPFLAGS` environment variable, appended to the compiler defines. |
 
-The headers are header-only and free of Arduino dependencies except `St6AxisImu.h` and `ImuService.h` (both `#ifdef ARDUINO`). Nothing changes in the default build: with `COMPILE_IMU` undefined the firmware has the same feature set as before (sketch size 1,756,521 bytes, identical to `main`, ESP32 core 2.0.17).
+The headers are header-only and free of Arduino dependencies except `St6AxisImu.h` and `ImuService.h` (both `#ifdef ARDUINO`). Nothing changes in the default build: with `COMPILE_IMU` undefined the firmware has the same feature set as before (only the empty `imuBegin()` is added).
 
 ## 2. Building with the IMU
 
+Use the repo builder (`build.sh`, pinned core 2.0.11, settings from `Firmware/BlueSMiRF-v2/build.conf`):
+
 ```bash
-# Same board options as .vscode/tasks.json; min_spiffs == the BlueSMiRF partition layout
-arduino-cli compile \
-  --fqbn esp32:esp32:esp32:FlashSize=8M,PSRAM=enabled,PartitionScheme=min_spiffs \
-  --build-property "compiler.cpp.extra_flags=-DCOMPILE_IMU -DIMU_TYPE=1 -DIMU_UART_RX=16 -DIMU_UART_TX=17 -DIMU_POLE_LENGTH_M=1.8" \
-  Firmware/BlueSMiRF-v2
+EXTRA_CPPFLAGS="-DCOMPILE_IMU -DIMU_TYPE=1 -DIMU_UART_RX=16 -DIMU_UART_TX=17 -DIMU_POLE_LENGTH_M=1.8" ./build.sh
+EXTRA_CPPFLAGS="-DCOMPILE_IMU -DIMU_TYPE=3" make      # same, through the Makefile
 ```
 
-`IMU_TYPE`: 1 Hipnuc, 2 WitMotion, 3 ST 6-axis (I2C), 4 BNO08x UART-RVC. Pins default to an ESP32 DevKit (UART2 16/17, I2C 21/22). Local results on 2026-12-21: all five variants compile with `--warnings all` and no warnings from the new code; IMU builds are 1,779,789 to 1,784,721 bytes (90% of the 1,966,080-byte app partition).
+`IMU_TYPE`: 1 Hipnuc, 2 WitMotion, 3 ST 6-axis (I2C), 4 BNO08x UART-RVC. Pins default to an ESP32 DevKit (UART2 16/17, I2C 21/22).
+
+Local results on 2026-12-21 (`./build.sh BlueSMiRF-v2`, 3,932,160-byte app partition):
+
+| Core | IMU off | Hipnuc | WitMotion | ST 6-axis | BNO08x RVC |
+|---|---|---|---|---|---|
+| 2.0.11 (pinned) | 1,711,681 B | 1,735,389 B | 1,735,613 B | 1,740,213 B | 1,735,393 B |
+| 2.0.17 (CI check) | 1,759,369 B | - | - | 1,787,477 B | - |
+
+No compiler warnings come from the new code (also checked with `--warnings all`).
 
 ### Pins on a stock BlueSMiRF v2
 

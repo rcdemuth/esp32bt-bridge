@@ -2,6 +2,13 @@
 
 Repo-level changes for esp32bt-bridge. Upstream SparkFun firmware history is in `Firmware/changelog.md`.
 
+## 2026-12-21: Hardware research and optional IMU / tilt module
+
+- `docs/hardware/`: IMU, GNSS (Galileo E6/HAS), IMU-integrated GNSS boards, WitMotion, BOM with cost estimates, IMU driver guide, and `SUMMARY.md`.
+- `Firmware/BlueSMiRF-v2/src/Imu/` + `Imu.ino`: header-only Hipnuc HI91, WitMotion 0x55 and BNO08x UART-RVC parsers, an ST ISM330DHCX / ASM330LHH(X) / LSM6DSV16X I2C driver, tilt filter and pole-tip math, and a GGA/GNS/RMC/GLL tilt splice modelled on RTK Everywhere `Tilt.ino`. Compiled only with `-DCOMPILE_IMU`; `setup()` gains one `imuBegin()` call, which is empty by default.
+- `build.sh`: optional `EXTRA_CPPFLAGS` environment variable.
+- `tools/imu_host_test/` host unit tests and the `IMU module` workflow.
+
 ## 2026-12-21: Build fixes, upstream sync, Codespaces
 
 ### Firmware bug fixes (`Firmware/BlueSMiRF-v2`)

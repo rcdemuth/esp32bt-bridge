@@ -11,7 +11,7 @@ Prepared overnight 2026-12-21 for `rcdemuth/esp32bt-bridge`. Prices are as of 20
 | [BOM.md](BOM.md) | Chargers, gauges, regulators, antennas, connectors, enclosures, pole hardware, radios; two priced rover BOMs |
 | [IMU_DRIVER.md](IMU_DRIVER.md) | The IMU/tilt code added to the firmware: design, build flags, wiring, how it reuses SparkFun upstream code |
 
-None of this hardware was covered in the repo before: the repo had no hardware docs and no GNSS- or IMU-specific code, so every item below is new to the repo.
+None of this hardware was covered in the repo before. There were no GNSS/IMU hardware docs and no GNSS- or IMU-specific code; `docs/UPSTREAMS.md` lists RTK Everywhere and RTK LoRa only as reference upstreams. Every item below is new to the repo.
 
 ## 1. Top recommendations
 
@@ -59,8 +59,8 @@ Other picks: use a BQ24074 power-path charger rather than a TP4056 (which has no
   * an ESP32 task wrapper
 * `Firmware/BlueSMiRF-v2/Imu.ino` plus one `imuBegin();` line in `setup()`. **All of it is behind `COMPILE_IMU`, so the default firmware is unchanged.**
 * `tools/imu_host_test/`: host unit tests, all passing.
-* `.github/workflows/imu-module.yml`: runs the host tests and compiles the firmware with the IMU off and for each of the 4 IMU types.
-* Build: all 5 variants compile locally against ESP32 core 2.0.17 at 90% of the app partition. See IMU_DRIVER.md for flags and pins.
+* `.github/workflows/imu-module.yml`: runs the host tests and builds the firmware with `build.sh` for each of the 4 IMU types. `build.sh` gained an optional `EXTRA_CPPFLAGS` variable for this.
+* Build: with the new `build.sh` (core 2.0.11), the default firmware and all 4 IMU variants build locally (44% of the app partition). Core 2.0.17 was also checked. Enable the IMU with `EXTRA_CPPFLAGS="-DCOMPILE_IMU -DIMU_TYPE=1" ./build.sh`. See IMU_DRIVER.md for flags and pins.
 
 ## 3. Open questions for you
 1. **GNSS choice:** LG290P (cheapest E6, HAS still maturing) or UM980 (mature, 115200 default)? Which receiver do you already have on the bench?

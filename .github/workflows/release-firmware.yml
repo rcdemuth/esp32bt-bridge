@@ -29,7 +29,7 @@ jobs:
 
     steps:
       - name: Checkout Repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Determine Version and Tag
         id: vars
@@ -69,7 +69,7 @@ jobs:
           cat SHA256SUMS.txt
 
       - name: Upload Build Artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: BlueSMiRF-Firmware-${{ env.TAG }}
           path: |

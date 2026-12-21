@@ -28,10 +28,10 @@ jobs:
     env:
       ESP32_CORE_VERSION: ${{ matrix.core }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Cache Arduino core and libraries
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.arduino15
@@ -46,7 +46,7 @@ jobs:
 
       - name: Upload BlueSMiRF-v2 firmware
         if: matrix.primary
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: BlueSMiRF-v2-firmware-${{ github.sha }}
           path: build/BlueSMiRF-v2/
@@ -54,7 +54,7 @@ jobs:
 
       - name: Upload test sketch binaries
         if: matrix.primary
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: test-sketches-${{ github.sha }}
           path: |
@@ -66,8 +66,8 @@ jobs:
     name: Companion web app
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
@@ -77,7 +77,7 @@ jobs:
     name: Codespaces devcontainer
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # Builds .devcontainer/ exactly as Codespaces does (including postCreateCommand), then runs `make` inside it
       - uses: devcontainers/ci@v0.3
         with:

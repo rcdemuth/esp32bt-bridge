@@ -5,7 +5,8 @@
 //* Adjust the Bluetooth connection timeout
 #include "src/BluetoothSerial/BluetoothSerial.h"
 
-#include <BleSerial.h> //Click here to get the library: http://librarymanager/All#ESP32_BleSerial v1.0.4 by Avinab Malla
+#include <BleSerial.h> //Click here to get the library: http://librarymanager/All#ESP32_BleSerial v2.0.1 by Avinab Malla
+#include <BleSerialServer.h> // Part of ESP32_BleSerial v2. Gives access to the shared BLEServer for disconnect()
 
 extern void systemPrintln(const char *value);
 
@@ -136,7 +137,10 @@ class BTLESerial : public virtual BTSerialInterface, public BleSerial
     // Missing from BleSerial
     bool begin(String deviceName, bool isMaster, uint16_t rxQueueSize, uint16_t txQueueSize)
     {
-        BleSerial::begin(deviceName.c_str());
+        // BleSerial v2 defaults led_pin to GPIO13 and drives it HIGH/LOW on connect/disconnect.
+        // GPIO13 is the BlueSMiRF CONNECT LED, which is owned by the LED task (LED.ino), so pass -1 to disable
+        // the library's LED handling.
+        BleSerial::begin(deviceName.c_str(), -1);
         return true;
     }
 
@@ -161,8 +165,10 @@ class BTLESerial : public virtual BTSerialInterface, public BleSerial
 
     void disconnect()
     {
-        // Server->disconnect(Server->getConnId());
-        // No longer used in v2 of BleSerial
+        // BleSerial v2 moved the BLEServer into the BleSerialServer singleton
+        BLEServer *server = BleSerialServer::getInstance().Server;
+        if (server != nullptr && server->getConnectedCount() > 0)
+            server->disconnect(server->getConnId());
     }
 
     void end()
@@ -182,6 +188,7 @@ class BTLESerial : public virtual BTSerialInterface, public BleSerial
 
     esp_err_t register_callback(esp_spp_cb_t callback)
     {
+        // BLE connect/disconnect is detected by polling connected() in bluetoothUpdate()
         return ESP_OK;
     }
 
@@ -232,9 +239,6 @@ class BTLESerial : public virtual BTSerialInterface, public BleSerial
     //     connectionCallback(ESP_SPP_CLOSE_EVT, nullptr); // Trigger callback to bluetoothCallback()
     //     // Server->startAdvertising(); // No longer used in v2 of BleSerial
     // }
-
-  private:
-    esp_spp_cb_t connectionCallback;
 };
 
 #endif // COMPILE_BT

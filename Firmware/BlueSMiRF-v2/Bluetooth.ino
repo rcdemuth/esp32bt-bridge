@@ -21,7 +21,10 @@ void bluetoothBegin()
         else if (settings.btType == BLUETOOTH_RADIO_BLE)
             bluetoothSerial = new BTLESerial();
         else
+        {
             systemPrintln("Error: Unknown Bluetooth setting");
+            return; // bluetoothSerial is still nullptr, do not dereference it below
+        }
     }
 
     if (strlen(settings.btNickname) == 0)
@@ -31,18 +34,17 @@ void bluetoothBegin()
                  btMACAddress[5]);
     }
 
-    char bluetoothTypeString[10] = "";
-    if (settings.btType == BLUETOOTH_RADIO_BLE)
-        strcpy(bluetoothTypeString, "-BLE");
+    const char *bluetoothTypeString = (settings.btType == BLUETOOTH_RADIO_BLE) ? "-BLE" : "";
 
     snprintf(broadcastName, sizeof(broadcastName), "%s%s", settings.btNickname, bluetoothTypeString);
 
     // https://stackoverflow.com/questions/51534284/how-to-circumvent-format-truncation-warning-in-gcc
-    snprintf(broadcastNamePaired, sizeof(broadcastNamePaired), "%s%s-Paired", broadcastName, bluetoothTypeString) < 0
+    // broadcastName already carries the "-BLE" suffix (if any), so do not append bluetoothTypeString again.
+    // Previously this produced names such as 'BlueSMiRF-50AF-BLE-BLE-Paired'.
+    snprintf(broadcastNamePaired, sizeof(broadcastNamePaired), "%s-Paired", broadcastName) < 0
         ? snprintfAbort()
         : (void)0;
-    snprintf(broadcastNameConnected, sizeof(broadcastNameConnected), "%s%s-Connected", broadcastName,
-             bluetoothTypeString) < 0
+    snprintf(broadcastNameConnected, sizeof(broadcastNameConnected), "%s-Connected", broadcastName) < 0
         ? snprintfAbort()
         : (void)0; // BlueSMiRF-50AF-Connected
 

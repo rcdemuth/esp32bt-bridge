@@ -230,7 +230,7 @@ For the BlueSMiRF, single-stack builds of the same code (measurement only, not p
 66,452 bytes static RAM (Bluedroid only) and 1,391,168 / 61,864 (NimBLE only): carrying NimBLE as a runtime option
 costs 104,176 bytes of flash and 6,592 bytes of static RAM in the 8 MB image. On the 4 MB boards the NimBLE images are
 402,016 (S3) to 549,040 (ESP32) bytes smaller and use 4,604 (ESP32) to 14,720 (C3) bytes less static RAM. On top of
-that, each NimBLE connection allocates the two stream buffers (6 KB) from the heap.
+that, the NimBLE glue allocates its two stream buffers (6 KB) from the heap once at start.
 
 ### Radio modes
 

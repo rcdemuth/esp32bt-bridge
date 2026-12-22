@@ -2,7 +2,7 @@
   Which BLE host stacks this firmware image contains. Set by build.sh with -DBRIDGE_BLE_STACKS=<n>:
 
     1  Bluedroid only (default, also Arduino IDE builds). SPP, BLE and SPP+BLE.
-    2  NimBLE only ("-nimble" images for the 4 MB boards). BLE only, no Classic SPP even on the original ESP32.
+    2  NimBLE only ("-nimble" images for the ESP32, S3 and C3 dev kits; none for the C6). BLE only, no Classic SPP even on the original ESP32.
     3  Both (bluesmirf-v2). Bluedroid for SPP and SPP+BLE; AT-BleStack picks Bluedroid or NimBLE for BLE-only mode,
        applied at boot.
 

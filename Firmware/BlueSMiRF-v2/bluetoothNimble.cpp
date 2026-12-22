@@ -48,15 +48,22 @@ class LinkCallbacks : public NimBLEServerCallbacks
 {
     void onConnect(NimBLEServer *, NimBLEConnInfo &) override
     {
+        // A bridge write that raced the last disconnect may have left data behind: the new client has not
+        // subscribed yet, so the stream is not ready and flush() only discards it
+        if (running)
+            txStream.flush();
         if (linkCallback != nullptr)
             linkCallback(true);
     }
     void onDisconnect(NimBLEServer *, NimBLEConnInfo &, int) override
     {
         // Drop data queued for the client that left, so the next one does not start with stale GNSS data. NimBLE has
-        // already ended the subscription (TERM) here, so the stream is not ready and its flush() discards the buffer;
-        // this runs in the NimBLE host task, the same task as the stream's own sending.
-        txStream.flush();
+        // deleted the connection before this event, so the stream is not ready and its flush() discards the buffer
+        // without sending or waiting. This runs in the NimBLE host task, the same task as the stream's own sending.
+        // Relies on one connection at most (CONFIG_BT_NIMBLE_MAX_CONNECTIONS=1 in build.sh). Skipped while end()
+        // frees the streams.
+        if (running)
+            txStream.flush();
         if (linkCallback != nullptr)
             linkCallback(false);
     }
@@ -112,7 +119,7 @@ bool BTNimbleSerial::begin(const char *deviceName, bool isMaster, bool disableBL
     return true;
 }
 
-// Not called by the firmware (Bluetooth is never stopped at runtime; settings changes reboot). Kept for the interface.
+// Bluetooth is never stopped at runtime (settings changes reboot); this only runs when begin() fails to advertise.
 void BTNimbleSerial::end()
 {
     if (server == nullptr)

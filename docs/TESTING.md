@@ -109,7 +109,8 @@ stacks) or an `esp32-devkit-nimble`, `esp32s3-devkit-nimble` or `esp32c3-devkit-
       backpressure); compare the B/s with step 9's Bluedroid figures in `ble.jsonl`.
 * [ ] Note free heap in `ATI` for Bluedroid (`AT-BleStack=0`) and NimBLE (`AT-BleStack=1`) in BLE-only mode: that is
       the RAM comparison the build cannot measure.
-* [ ] Dev kits: the same with a `-nimble` image (`ATI`: `Image: BLE stacks NimBLE only, update id <board>-nimble`).
+* [ ] ESP32, S3 and C3 dev kits: the same with their `-nimble` image (`ATI`: `Image: BLE stacks NimBLE only, update id
+      <board>-nimble`). The C6 has no NimBLE image.
 * [ ] Back to the default: `AT-BleStack=0`, `AT-BluetoothType=3`, `ATW`, `ATZ`.
 
 ### 5. Dual mode (SPP + BLE at once)

@@ -11,7 +11,7 @@ export interface BridgeBoard {
   hasClassicBt: boolean;
   pinsFixed: boolean;
   uart: string;
-  hasNimble?: boolean; // Image contains NimBLE next to Bluedroid (AT-BleStack). 4 MB boards use separate -nimble images.
+  hasNimble?: boolean; // Image contains NimBLE next to Bluedroid (AT-BleStack). ESP32/S3/C3 dev kits use separate -nimble images (none for the C6).
 }
 
 export const BRIDGE_BOARDS: BridgeBoard[] = [

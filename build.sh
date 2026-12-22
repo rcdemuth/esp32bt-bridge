@@ -60,6 +60,7 @@ BOARD_TARGETS=(bluesmirf-v2 esp32-devkit esp32s3-devkit esp32c3-devkit esp32c6-d
 # ATT MTU 515: payloads of at most 512 bytes (the attribute size limit, NimBLE rejects longer writes; Bluedroid's
 # library caps its packets at 512 too). NimBLEStream also sizes its notification buffer from this define.
 # Configured through NimBLE-Arduino's documented CONFIG_BT_NIMBLE_* defines; the library itself is not edited.
+# bluetoothNimble.cpp relies on MAX_CONNECTIONS=1 (it clears the TX stream on connect/disconnect).
 NIMBLE_FLAGS="-DCONFIG_BT_NIMBLE_ROLE_CENTRAL_DISABLED -DCONFIG_BT_NIMBLE_ROLE_OBSERVER_DISABLED -DCONFIG_BT_NIMBLE_MAX_CONNECTIONS=1 -DCONFIG_BT_NIMBLE_MSYS1_BLOCK_COUNT=24 -DCONFIG_BT_NIMBLE_ATT_PREFERRED_MTU=515"
 TOOL_TARGETS=(HardwareTest Buttons SerialToSerialBT)
 
@@ -303,6 +304,7 @@ fi
 needs_toolchain=0
 for t in "${targets[@]}"; do
   if is_board "$t" || is_tool "$t"; then needs_toolchain=1;
+  elif [[ "$t" == esp32c6-devkit-nimble ]]; then die "No esp32c6-devkit-nimble image: NimBLE streams cannot start on the C6 (docs/BLUETOOTH.md)"
   elif [[ "$t" != "test" && "$t" != "web" ]]; then die "Unknown target '$t'. Targets: $(./build.sh --list | tr '\n' ' ')"; fi
 done
 [[ $needs_toolchain -eq 1 ]] && setup_toolchain

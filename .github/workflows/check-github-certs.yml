@@ -42,7 +42,9 @@ jobs:
         id: check
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: python3 tools/check_github_certs.py --summary "$RUNNER_TEMP/cert-summary.md"
+        run: |
+          set -o pipefail
+          python3 tools/check_github_certs.py --summary "$RUNNER_TEMP/cert-summary.md" 2>&1 | tee "$RUNNER_TEMP/check.log"
 
       - name: Open issue
         id: issue
@@ -95,12 +97,12 @@ jobs:
           if ! pr_url=$(gh pr create --base main --head "$branch" --title "Update pinned GitHub root CAs" \
                           --body-file "$RUNNER_TEMP/cert-summary.md" 2> "$RUNNER_TEMP/pr-error.txt"); then
             cat "$RUNNER_TEMP/pr-error.txt"
-            touch "$RUNNER_TEMP/failure-reported"
             gh issue comment "$ISSUE" --body "The pull request could not be opened: $(cat "$RUNNER_TEMP/pr-error.txt")
 
           The tested update is on branch \`$branch\`. Open a pull request from it and merge it:
           ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/compare/main...${branch}
-          To let this workflow do it next time, turn on Settings > Actions > General > Allow GitHub Actions to create and approve pull requests."
+          To let this workflow do it next time, turn on Settings > Actions > General > Allow GitHub Actions to create and approve pull requests." \
+              && touch "$RUNNER_TEMP/failure-reported"
             exit 1
           fi
           # Every firmware target and the host tests were built in this job with these changes
@@ -116,6 +118,11 @@ jobs:
           [[ -f "$RUNNER_TEMP/failure-reported" ]] && exit 0 # The pull request step already explained it
           run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
           body="The weekly GitHub certificate check failed: $run_url"
+          if [[ -f "$RUNNER_TEMP/check.log" ]] && grep -q "^error" "$RUNNER_TEMP/check.log"; then
+            body="$body
+
+          $(grep "^error" "$RUNNER_TEMP/check.log")"
+          fi
           if [[ -n "$ISSUE" ]]; then
             gh issue comment "$ISSUE" --body "$body"
             exit 0

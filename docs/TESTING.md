@@ -84,14 +84,24 @@ the scripted tests. Write down the firmware version you test (`ATV`).
       `python3 tools/bridge_test.py --wired COM_A --ble-name BlueSMiRF-XXXX-BLE --baud 115200 --bytes 200000
       --label bluedroid --runs 3 --json-out ble.jsonl`. Expect `OK` at GNSS-like rates; see step 9 for bursts.
 
-### 4N. BLE on NimBLE (BLE Serial - NUS on NimBLE-Arduino)
+### 4N. BLE on NimBLE (NimBLE-Arduino 2.6.1 NimBLEStreamServer)
+
+NimBLEStreamServer is new (March 2026) and this is its first test with GNSS apps. Use the `bluesmirf-v2` image (both
+stacks) or a `<board>-nimble` image.
 
 * [ ] `AT-BleStack=1` while `AT-BluetoothType=3`: refused with "NimBLE runs only in BLE-only mode...".
-      `AT-BluetoothType=1`, `AT-BleStack=1`, `ATW`, `ATZ`. `ATI` shows `BLE (NimBLE, BLE Serial - NUS 2.2.0)`.
+      `AT-BluetoothType=1`, `AT-BleStack=1`, `ATW`, `ATZ`. `ATI` shows `BLE (NimBLE, NimBLE-Arduino 2.6.1 NimBLEStreamServer)`.
 * [ ] `AT-BluetoothType=3` now: refused with "SPP needs the Bluedroid stack...".
-* [ ] Same name (`BlueSMiRF-XXXX-BLE`), same app steps as step 4 on iPhone and Android with **SW Maps** and
-      **nRF Connect**: position in SW Maps; text both ways in nRF Connect's UART view.
-* [ ] `ATI` while connected: `subscribed`, MTU, bytes sent/received, drops 0. `ATH` drops the phone; it can reconnect.
+* [ ] Same name (`BlueSMiRF-XXXX-BLE`) and same service in a scanner (nRF Connect): service 6E400001, RX 6E400002
+      with Write and Write Without Response, TX 6E400003 with Notify.
+* [ ] **SW Maps (or another GNSS app that uses the Nordic UART Service), data both ways**, on iPhone and Android:
+      connect to `BlueSMiRF-XXXX-BLE` as a BLE GNSS receiver. GNSS -> phone: position and satellites appear and keep
+      updating for at least 10 minutes. Phone -> GNSS: start the app's NTRIP client; the receiver reaches RTK float/fix
+      (or its RTCM input counter rises), which shows corrections flowing through RX. Disconnect and reconnect in the
+      app twice; data resumes each time.
+* [ ] nRF Connect UART view: text both ways.
+* [ ] `ATI` while connected: `connected, subscribed`, the MTU, `RX bytes dropped` 0. `ATH` drops the phone; it can
+      reconnect.
 * [ ] Throughput, 115200 baud: `python3 tools/bridge_test.py --wired COM_A --ble-name BlueSMiRF-XXXX-BLE --baud 115200
       --bytes 200000 --label nimble --runs 3 --json-out ble.jsonl`.
 * [ ] Throughput, 921600 baud (`AT-SerialSpeed=921600`, `ATW`, `ATX`): same with `--baud 921600`, once without and

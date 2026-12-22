@@ -8,9 +8,12 @@ Used by .github/workflows/check-github-certs.yml (weekly). Steps:
      the Mozilla store (certifi) certificate that issued the top certificate, or the top certificate itself if the
      server sends the root.
   3. Compare with Firmware/BlueSMiRF-v2/certs/github-hosts.json and github-roots.pem.
-     No change: print one line, write changed=false. Change: update both files (add new roots; drop a root only when
-     no host and no backup entry uses it), regenerate src/Ota/GithubRoots.h, write changed=true and a Markdown
-     summary for the pull request and issue.
+     No change: print one line, write changed=false. Change: update both files (add new roots; a root no host uses
+     any more is reported but kept, because one observation from one runner is not enough to drop a pin devices may
+     still need), regenerate src/Ota/GithubRoots.h, write changed=true, release_needed=true/false (whether the pins
+     changed) and a Markdown summary for the pull request and issue.
+     A recorded host that no longer appears in any redirect chain and cannot be reached (GitHub retired it) is
+     reported, not treated as a failure.
 
   check_github_certs.py [--repo owner/name] [--summary FILE] [--github-output FILE] [--dry-run]
 Environment: GH_TOKEN (optional, for the API and draft releases).
@@ -135,16 +138,7 @@ def _spki():
 
 
 def load_store():
-    import certifi
-    from cryptography import x509
-
-    store = {}
-    for block in github_roots.CERT_RE.findall(open(certifi.where()).read()):
-        cert = x509.load_pem_x509_certificate(block.encode())
-        names = [a.value for a in cert.subject if a.oid == x509.NameOID.COMMON_NAME]
-        if names:
-            store[names[0]] = cert
-    return store
+    return {name: cert for name, (cert, _block) in github_roots.mozilla_store().items()}
 
 
 def main():
@@ -173,11 +167,20 @@ def main():
             if host != "api.github.com" and host not in seen_hosts:
                 seen_hosts.append(host)
 
-    # 2. Root per host
+    # 2. Root per host. Hosts in today's redirect chains must work; a recorded host that is no longer in any chain
+    # and fails (retired hostname) is only reported.
     store = load_store()
     observed = {}
+    retired = []
     for host in sorted(set(seen_hosts) | set(recorded_hosts)):
-        observed[host] = identify_root(host, store)
+        try:
+            observed[host] = identify_root(host, store)
+        except Exception as error:  # noqa: BLE001
+            if host in seen_hosts:
+                raise
+            retired.append(host)
+            print(f"  {host}: not in today's redirect chains and not reachable ({error}); kept as recorded")
+            continue
         print(f"  {host}: root {observed[host]}")
 
     # 3. Compare
@@ -201,34 +204,45 @@ def main():
     unused_pins = [name for name in pinned_names if name not in needed]
     for name in missing_pins:
         changes.append(f"Root `{name}` added to github-roots.pem")
-    for name in unused_pins:
-        changes.append(f"Root `{name}` removed from github-roots.pem (no host or backup uses it)")
+    notes = [f"Root `{name}` is pinned but no host or backup entry uses it now. Kept; remove it by hand once "
+             "GitHub's change has settled." for name in unused_pins]
+    notes += [f"Recorded host `{host}` is no longer in GitHub's redirect chains and did not answer; kept in "
+              "github-hosts.json with its last root." for host in retired]
 
     changed = bool(changes)
+    release_needed = bool(missing_pins)  # Devices only need new firmware if the pinned set grew
+    for note in notes:
+        print("Note: " + note.replace("`", ""))
     if not changed:
         print("No change: GitHub update hosts still chain to the pinned roots.")
     else:
         print("Changes:\n  " + "\n  ".join(changes))
         if not args.dry_run:
-            recorded["hosts"] = dict(sorted(observed.items()))
+            recorded["hosts"] = dict(sorted({**recorded_hosts, **observed}.items()))
             with open(HOSTS_PATH, "w") as handle:
                 json.dump(recorded, handle, indent=2)
                 handle.write("\n")
-            order = [n for n in pinned_names if n in needed] + [n for n in needed if n not in pinned_names]
+            order = pinned_names + [n for n in needed if n not in pinned_names]
             github_roots.cmd_build(order)
             github_roots.cmd_header()
         if args.summary:
             with open(args.summary, "w") as handle:
                 handle.write("The weekly certificate check found a change in the root CAs of GitHub's firmware update "
                              "hosts.\n\n")
-                handle.write("\n".join(f"- {c}" for c in changes) + "\n\n")
+                handle.write("\n".join(f"- {c}" for c in changes + notes) + "\n\n")
                 handle.write("Host roots now:\n\n" + "\n".join(f"- `{h}`: {r}" for h, r in sorted(observed.items())))
-                handle.write("\n\nDevices only get the new pins with a new firmware release. A unit that has not "
-                             "updated before GitHub switches roots needs one USB flash (docs/TESTING.md).\n")
+                if release_needed:
+                    handle.write("\n\nNew roots were pinned. Devices only get them with a new firmware release. A unit "
+                                 "that has not updated before GitHub switches roots needs one USB flash "
+                                 "(docs/TESTING.md).\n")
+                else:
+                    handle.write("\n\nEvery root in use was already pinned, so released firmware keeps updating; no "
+                                 "release is needed for this change.\n")
 
     if args.github_output:
         with open(args.github_output, "a") as handle:
             handle.write(f"changed={'true' if changed else 'false'}\n")
+            handle.write(f"release_needed={'true' if release_needed else 'false'}\n")
     return 0
 
 

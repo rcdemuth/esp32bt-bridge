@@ -3,10 +3,13 @@ name: Check GitHub certificates
 # Weekly check that the hosts the firmware updater talks to (github.com and the release-asset host it redirects to)
 # still chain to the root CAs pinned in Firmware/BlueSMiRF-v2/certs/github-roots.pem.
 #   No change: one log line, nothing else.
-#   Change: update the PEM and host list, regenerate the firmware header, build every firmware target here, then
-#   update main through a pull request (merged once the builds in this job passed) and open an issue saying devices
-#   need a new release to get the new pins. This workflow never publishes a release.
+#   Change: open an issue (says whether devices need a new release), update the PEM and host list, regenerate the
+#   firmware header, build every firmware target here, then update main through a pull request (merged once the
+#   builds in this job passed) and link it in the issue. This workflow never publishes a release.
+#   Failure (any step): an issue or issue comment with the run link, so a broken check is not silent.
 # Pushes and pull requests made with GITHUB_TOKEN do not start other workflows, so the builds run in this job.
+# Opening the pull request needs the repository setting "Allow GitHub Actions to create and approve pull requests"
+# (Settings > Actions > General). Without it the update stays on its branch and the issue says how to finish it.
 
 on:
   schedule:
@@ -41,6 +44,20 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: python3 tools/check_github_certs.py --summary "$RUNNER_TEMP/cert-summary.md"
 
+      - name: Open issue
+        id: issue
+        if: steps.check.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [[ "${{ steps.check.outputs.release_needed }}" == "true" ]]; then
+            title="GitHub changed certificate authority: new firmware release needed"
+          else
+            title="GitHub certificate chain changed (roots already pinned, no release needed)"
+          fi
+          url=$(gh issue create --title "$title" --body-file "$RUNNER_TEMP/cert-summary.md")
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+
       - name: Cache ESP32 core and libraries
         if: steps.check.outputs.changed == 'true'
         uses: actions/cache@v6
@@ -62,10 +79,11 @@ jobs:
           ./build.sh test
           ./build.sh boards tools
 
-      - name: Pull request, merge, issue
+      - name: Pull request and merge
         if: steps.check.outputs.changed == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ISSUE: ${{ steps.issue.outputs.url }}
         run: |
           branch="certs/update-$(date -u +%Y%m%d-%H%M)"
           git config user.name "github-actions[bot]"
@@ -74,12 +92,38 @@ jobs:
           git add Firmware/BlueSMiRF-v2/certs Firmware/BlueSMiRF-v2/src/Ota/GithubRoots.h
           git commit -m "Update pinned GitHub root CAs (weekly certificate check)"
           git push origin "$branch"
-          pr_url=$(gh pr create --base main --head "$branch" \
-            --title "Update pinned GitHub root CAs" \
-            --body-file "$RUNNER_TEMP/cert-summary.md")
+          if ! pr_url=$(gh pr create --base main --head "$branch" --title "Update pinned GitHub root CAs" \
+                          --body-file "$RUNNER_TEMP/cert-summary.md" 2> "$RUNNER_TEMP/pr-error.txt"); then
+            cat "$RUNNER_TEMP/pr-error.txt"
+            gh issue comment "$ISSUE" --body "The pull request could not be opened: $(cat "$RUNNER_TEMP/pr-error.txt")
+
+          The tested update is on branch \`$branch\`. Open a pull request from it and merge it:
+          ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/compare/main...${branch}
+          To let this workflow do it next time, turn on Settings > Actions > General > Allow GitHub Actions to create and approve pull requests."
+            exit 1
+          fi
           # Every firmware target and the host tests were built in this job with these changes
           gh pr merge "$pr_url" --merge --delete-branch
-          gh issue create --title "GitHub changed certificate authority: new firmware release needed" \
-            --body "$(cat "$RUNNER_TEMP/cert-summary.md")
+          gh issue comment "$ISSUE" --body "Pins updated on main by $pr_url (every target built in ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID})."
 
-          Pins updated on main by $pr_url. Make a release (tag vX.Y) so devices get the new pins with ATU."
+      - name: Report failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ISSUE: ${{ steps.issue.outputs.url }}
+        run: |
+          run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          body="The weekly GitHub certificate check failed: $run_url"
+          if [[ -n "$ISSUE" ]]; then
+            gh issue comment "$ISSUE" --body "$body"
+            exit 0
+          fi
+          title="Weekly GitHub certificate check failed"
+          open=$(gh issue list --state open --search "\"$title\" in:title" --json number -q '.[0].number')
+          if [[ -n "$open" ]]; then
+            gh issue comment "$open" --body "$body"
+          else
+            gh issue create --title "$title" --body "$body
+
+          Check the log. Until it passes, a change in GitHub's certificate authorities would go unnoticed."
+          fi

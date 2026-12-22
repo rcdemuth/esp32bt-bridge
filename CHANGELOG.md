@@ -15,9 +15,10 @@ Details: [docs/BLUETOOTH.md](docs/BLUETOOTH.md), [docs/BOARDS.md](docs/BOARDS.md
 - BLE on Bluedroid from **ESP32_BleSerial 3.0.1 `BleBufferedSerial`**, wired as RTK Everywhere v3.5 does
   (`led_pin` -1, so the CONNECT LED stays with the firmware; library defaults). Project rule: no in-house BLE library;
   libraries are pinned dependencies, never copied or edited. Known library limits documented in docs/BLUETOOTH.md.
-- **Optional NimBLE for BLE-only mode** through **BLE Serial - NUS 2.2.0** on **NimBLE-Arduino 2.6.1**:
-  `AT-BleStack=1` on the `bluesmirf-v2` image (both stacks, chosen at boot), separate `-nimble` images for the 4 MB
-  boards. Same service UUIDs, name and AT commands; backpressure on NimBLE.
+- **Optional NimBLE for BLE-only mode** through **NimBLE-Arduino 2.6.1's own `NimBLEStreamServer`** (no wrapper
+  library): the standard Nordic UART Service built with NimBLE-Arduino calls, a receive-only stream on RX and a
+  send-only stream on TX. `AT-BleStack=1` on the `bluesmirf-v2` image (both stacks, chosen at boot), separate
+  `-nimble` images for the 4 MB boards. Same service UUIDs, name and AT commands; backpressure on NimBLE.
 - **SPP + BLE at the same time** (`AT-BluetoothType=3`), default on ESP32 boards. Units upgraded from v1.x keep their
   stored type.
 - `AT-BluetoothPairingMode=1`: numeric-comparison pairing confirmed with the PAIR button (MITM-protected link).
@@ -40,9 +41,11 @@ Details: [docs/BLUETOOTH.md](docs/BLUETOOTH.md), [docs/BOARDS.md](docs/BOARDS.md
   instead of SparkFun's binaries repository. Per-board and per-BLE-stack image, numeric version compare, SHA-256
   checked before the new image is marked bootable. Replaces ESP32-OTA-Pull, which cannot follow GitHub's redirects.
 - **Pinned GitHub root CAs** (`certs/github-roots.pem`: USERTrust ECC, ISRG Root X1 in use; Sectigo E46/R46,
-  USERTrust RSA, ISRG Root X2 as backups). A failed TLS check installs nothing and says so.
+  USERTrust RSA, ISRG Root X2 as backups). A failed certificate check installs nothing and says so; other TLS
+  errors (timeout, memory) get their own message.
 - Weekly **certificate check workflow**: follows the real redirect chains, compares roots with the pinned set, and
-  updates main through a pull request plus an issue when GitHub changes certificate authority. Never publishes.
+  updates main through a pull request plus an issue when GitHub changes certificate authority; a failed run opens or
+  comments on an issue. Never publishes.
 
 ### Fixes
 - Settings are migrated from the v1 layout instead of being reset to defaults on any layout change.
@@ -64,6 +67,7 @@ Details: [docs/BLUETOOTH.md](docs/BLUETOOTH.md), [docs/BOARDS.md](docs/BOARDS.md
 
 ### Build and CI
 - 9 firmware images: `bluesmirf-v2` (Bluedroid + NimBLE) and Bluedroid and `-nimble` images for each dev kit.
+- The release workflow refreshes a draft release (it stays a draft) but never replaces the assets of a published one.
 - `build.sh` verifies each image's partition table (arduino-cli can wipe the build folder when options change, and
   the core then silently used its default table).
 - `./build.sh` builds any board, the test sketches, host tests and the web app with pinned versions; `make` wraps it.

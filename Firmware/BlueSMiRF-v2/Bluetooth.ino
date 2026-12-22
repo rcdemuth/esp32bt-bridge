@@ -779,7 +779,7 @@ void bluetoothDisconnectAll()
     if (bluetoothBleConnected())
     {
         bluetoothSerialBle->flush(); // Hand the "OK" to the library
-        delay(100);                  // BleBufferedSerial sends one queued packet per 20 ms
+        delay(250); // BleBufferedSerial sends one queued packet per 20 ms (queue of 10); NimBLE: radio queue
     }
 #if BRIDGE_HAS_CLASSIC_BT
     if (bluetoothSppConnected())
@@ -909,9 +909,9 @@ bool bluetoothDataAvailable()
 // SPP: every byte is delivered while the link is up (the call waits for the radio, which backs up the serial
 // buffers and, with flow control, RTS).
 // BLE on Bluedroid (ESP32_BleSerial BleBufferedSerial): one write per frame; the library queues or drops by its own
-// rules (docs/BLUETOOTH.md). BLE on NimBLE (BLE Serial - NUS): the library's write waits for buffer space, so the
-// frame is retried while the client stays subscribed (backpressure). Bytes a BLE library did not take are counted in
-// bleDroppedBytes (ATI).
+// rules (docs/BLUETOOTH.md). BLE on NimBLE (NimBLEStreamServer): write() returns the bytes the stream accepted, so the
+// rest of the frame is kept and retried while the client stays subscribed (backpressure). Bytes a BLE library did not
+// take are counted in bleDroppedBytes (ATI).
 int bluetoothWrite(const uint8_t *buffer, int length)
 {
 #ifdef COMPILE_BT
@@ -952,7 +952,7 @@ int bluetoothBleWrite(const uint8_t *buffer, int length)
     {
         size_t accepted = bluetoothSerialBle->write(&buffer[sent], length - sent);
         if (accepted == 0)
-            vTaskDelay(1); // Library buffer full after its write timeout: retry while the client is subscribed
+            vTaskDelay(1); // Stream buffer full: retry the rest while the client is subscribed
         sent += accepted;
     }
     return sent;
@@ -1022,7 +1022,13 @@ void bluetoothPrintStatus()
 #endif
 #if BRIDGE_HAS_BLUEDROID && BRIDGE_HAS_NIMBLE
     if ((settings.bleStack == BLE_STACK_NIMBLE) && (bleActiveStack != BLE_STACK_NIMBLE))
-        systemPrintln("  AT-BleStack=1 (NimBLE) is ignored: NimBLE runs only in BLE-only mode (AT-BluetoothType=1)");
+    {
+        // Saved settings that select NimBLE at the next boot are pending, not ignored
+        if (bridge::bleStackFor(settings.btType, settings.bleStack, true, true) == BLE_STACK_NIMBLE)
+            systemPrintln("  AT-BleStack=1 (NimBLE) takes effect after a restart (ATZ)");
+        else
+            systemPrintln("  AT-BleStack=1 (NimBLE) is ignored: NimBLE runs only in BLE-only mode (AT-BluetoothType=1)");
+    }
 #endif
     if (btUsesBle() && (bluetoothSerialBle != nullptr))
     {

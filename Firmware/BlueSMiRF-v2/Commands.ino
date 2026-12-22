@@ -484,7 +484,12 @@ bool valBleStack(void *value, uint32_t valMin, uint32_t valMax)
 #if !BRIDGE_HAS_NIMBLE
     if (settingValue == BLE_STACK_NIMBLE)
     {
-        systemPrintf("This firmware image has no NimBLE. Install the %s-nimble image for NimBLE.\r\n", board.id);
+        // The release bluesmirf-v2 image has both stacks; there is no bluesmirf-v2-nimble image
+        if (strcmp(board.id, "bluesmirf-v2") == 0)
+            systemPrintln("This firmware image has no NimBLE (built without it). Install the bluesmirf-v2 image from "
+                          "GitHub Releases, which has both stacks.");
+        else
+            systemPrintf("This firmware image has no NimBLE. Install the %s-nimble image for NimBLE.\r\n", board.id);
         return false;
     }
 #endif

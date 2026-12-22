@@ -57,7 +57,8 @@ enum Result
     OTA_SIZE_MISMATCH,
     OTA_HASH_MISMATCH,
     OTA_BAD_MANIFEST,
-    OTA_TLS_FAILED,
+    OTA_TLS_FAILED, // Certificate does not chain to a pinned root
+    OTA_TLS_ERROR,  // Other TLS failure (handshake timeout, connection closed, out of memory)
 };
 
 inline const char *resultText(Result result)
@@ -85,6 +86,9 @@ inline const char *resultText(Result result)
     case OTA_TLS_FAILED:
         return "TLS certificate check failed: the server does not chain to a pinned GitHub root CA. Nothing was "
                "installed. Update over USB (docs/TESTING.md) or wait for a release with new certificates";
+    case OTA_TLS_ERROR:
+        return "TLS connection failed (network or memory error, not a certificate problem). Nothing was installed. "
+               "Try again";
     }
     return "Unknown";
 }
@@ -110,19 +114,18 @@ inline void prepareHttp(HTTPClient &http)
     http.setUserAgent("esp32bt-bridge");
 }
 
-// True if the last connection failed in the TLS layer (certificate not trusted, handshake error).
-// lastError() holds the socket number after a good connect and -1 for a plain socket/DNS failure; mbedTLS errors
-// are -0x1000 and below (X509 certificate verify failed = -0x2700).
-inline bool tlsFailed(WiFiClientSecure &client)
+// Result for a request that did not return 200: OTA_TLS_FAILED if the server's certificate did not chain to a pinned
+// root (mbedTLS MBEDTLS_ERR_X509_CERT_VERIFY_FAILED, -0x2700), OTA_TLS_ERROR for any other mbedTLS error (-0x1000 and
+// below), else OTA_HTTP_FAILED. lastError() holds the socket number after a good connect and -1 for a plain
+// socket/DNS failure.
+inline Result failureFor(WiFiClientSecure &client)
 {
     char text[96];
     int error = client.lastError(text, sizeof(text));
-    if (error <= -0x1000)
-    {
-        log_e("TLS error -0x%04X: %s", -error, text);
-        return true;
-    }
-    return false;
+    if (error > -0x1000)
+        return OTA_HTTP_FAILED;
+    log_e("TLS error -0x%04X: %s", -error, text);
+    return (error == -0x2700) ? OTA_TLS_FAILED : OTA_TLS_ERROR;
 }
 
 // Download the manifest and pick the entry for boardId (update id) and imageStack ("Bluedroid", "NimBLE",
@@ -143,7 +146,7 @@ inline Result fetchManifest(const char *manifestUrl, const char *boardId, const 
     if (httpCode != HTTP_CODE_OK)
     {
         http.end();
-        return tlsFailed(client) ? OTA_TLS_FAILED : OTA_HTTP_FAILED;
+        return failureFor(client);
     }
     String payload = http.getString();
     http.end();
@@ -191,7 +194,7 @@ inline Result install(const Release &release, ProgressCallback progress, int &ht
     if (httpCode != HTTP_CODE_OK)
     {
         http.end();
-        return tlsFailed(client) ? OTA_TLS_FAILED : OTA_HTTP_FAILED;
+        return failureFor(client);
     }
 
     int totalLength = http.getSize(); // -1 if the server did not send Content-Length

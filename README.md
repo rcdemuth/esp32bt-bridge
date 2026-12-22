@@ -12,8 +12,8 @@ firmware with the Bluetooth stack of [SparkFun RTK Everywhere](https://github.co
   `ATI` (status) and `ATK` (forget bonds).
 * **Firmware updates** over WiFi (`ATU`) from this repository's [GitHub Releases](https://github.com/rcdemuth/esp32bt-bridge/releases),
   TLS-checked against pinned GitHub root CAs.
-* **BLE** from maintained libraries (ESP32_BleSerial BleBufferedSerial on Bluedroid; optional NimBLE through BLE
-  Serial - NUS). Experimental, unmaintained branches with in-house BLE code (backpressure instead of drops, works at
+* **BLE** from maintained libraries (ESP32_BleSerial BleBufferedSerial on Bluedroid; optional NimBLE through
+  NimBLE-Arduino's own NimBLEStreamServer). Experimental, unmaintained branches with in-house BLE code (backpressure instead of drops, works at
   MTU 23, pacing by controller buffers, a NimBLE adapter) are open to anyone who wants to take them on:
   [`experimental/blenus-serial`](https://github.com/rcdemuth/esp32bt-bridge/tree/experimental/blenus-serial),
   [`experimental/ble-nimble-wip`](https://github.com/rcdemuth/esp32bt-bridge/tree/experimental/ble-nimble-wip).
@@ -42,9 +42,6 @@ One command, on Linux/macOS/WSL or in a GitHub Codespace (the devcontainer insta
 the app image (`esp32bt-bridge_<board>_vX.Y.bin`, for `ATU` or flashing at 0x10000), a full image to flash at 0x0
 (`..._FULL.bin`), the bootloader/partition files and `flash_args.txt` with the esptool offsets.
 `make flash PORT=/dev/ttyUSB0 TARGET=bluesmirf-v2` flashes over USB without erasing settings.
-
-Build on a case-sensitive file system (Linux, WSL, Codespaces): the NimBLE library's `BLESerial.h` and ESP32_BleSerial's
-`BleSerial.h` differ only in case.
 
 Arduino IDE (Bluedroid only): open `Firmware/BlueSMiRF-v2/BlueSMiRF-v2.ino` with core 3.0.7, JC_Button 2.1.2,
 ArduinoJson 7.4.2 and ESP32_BleSerial 3.0.1;

@@ -1,124 +1,197 @@
-// BTNimbleSerial: adapter from BTSerialInterface to "BLE Serial - NUS" (uutzinger BLESerial). See bluetoothNimble.h.
+// BTNimbleSerial: glue from BTSerialInterface to NimBLE-Arduino 2.6.1's NimBLEStreamServer. See bluetoothNimble.h.
+// Only NimBLE-Arduino calls; no buffering or flow control of its own.
 
 #if defined(BRIDGE_BLE_STACKS) && (BRIDGE_BLE_STACKS & 2)
 
 #include "bluetoothNimble.h"
 
-#include <BLESerial.h> // BLE Serial - NUS 2.2.0 (http://librarymanager/All#BLE_Serial_-_NUS), needs NimBLE-Arduino
-#include <logger.h>    // UUtzinger_logger, used by the library
+#include <NimBLEDevice.h> // NimBLE-Arduino 2.6.1 (http://librarymanager/All#NimBLE-Arduino)
+#include <NimBLEStream.h> // NimBLEStreamServer, in NimBLE-Arduino since 2.4.0
 
 extern void systemPrintf(const char *format, ...);
 
+// build.sh sets the preferred ATT MTU to 517, the value Bluedroid answers with (IDF 5.1 GATT_MAX_MTU_SIZE), so both
+// stacks offer the same MTU. NimBLEStream sizes its notification buffer from the same define.
+static_assert(CONFIG_BT_NIMBLE_ATT_PREFERRED_MTU == 517, "build.sh NIMBLE_FLAGS sets the preferred MTU to 517");
+
 namespace
 {
-// The library prints diagnostics to Serial by default. Serial is the bridged UART on every supported board, so its
-// diagnostics and the shared logger go nowhere.
-class NullPrint : public Print
+// Stream buffer sizes (heap, allocated by NimBLEStreamServer::begin). Reasons: docs/BLUETOOTH.md.
+//   TX (UART -> phone): four 512-byte bridge frames. Data that does not fit waits in the bridge's serial receive
+//                       buffer (bluetoothBleWrite retries), so a larger stream buffer would only add latency.
+//   RX (phone -> UART): 4096 bytes, the same as ESP32_BleSerial's receive buffer on Bluedroid. Holds a full RTCM
+//                       correction epoch while the bridge moves it to the UART.
+constexpr uint32_t NUS_TX_BUFFER_SIZE = 2048;
+constexpr uint32_t NUS_RX_BUFFER_SIZE = 4096;
+
+NimBLEServer *server = nullptr;
+NimBLEStreamServer rxStream; // Receive-only (txBufSize 0) on RX 6E400002
+NimBLEStreamServer txStream; // Send-only (rxBufSize 0) on TX 6E400003
+BleLinkCallback linkCallback = nullptr;
+uint32_t rxDroppedBytes = 0; // Written by the NimBLE host task only, read by ATI
+bool running = false;
+
+// RX overflow (NimBLE host task, RX buffer lock held; the lock is recursive so available() is safe here).
+// Policy: drop the oldest buffered bytes and keep the new write, as ESP32_BleSerial's receive buffer does on
+// Bluedroid. Newer corrections are worth more than older ones, and an overflow breaks an RTCM frame either way.
+NimBLEStream::RxOverflowAction rxOverflow(const uint8_t *data, size_t length, void *userArg)
 {
-  public:
-    size_t write(uint8_t) override
+    size_t room = NUS_RX_BUFFER_SIZE - rxStream.available();
+    if (length > room)
+        rxDroppedBytes += length - room;
+    return NimBLEStream::DROP_OLDER_DATA;
+}
+
+// Connection state for the CONNECT LED and the link state machine (NimBLE host task)
+class LinkCallbacks : public NimBLEServerCallbacks
+{
+    void onConnect(NimBLEServer *, NimBLEConnInfo &) override
     {
-        return 1;
+        if (linkCallback != nullptr)
+            linkCallback(true);
     }
-    size_t write(const uint8_t *, size_t size) override
+    void onDisconnect(NimBLEServer *, NimBLEConnInfo &, int) override
     {
-        return size;
+        if (linkCallback != nullptr)
+            linkCallback(false);
     }
 };
-NullPrint nullOutput;
-
-BleLinkCallback linkCallback = nullptr;
+LinkCallbacks linkCallbacks;
 } // namespace
-
-#define BLE ((BLESerial *)_ble)
 
 bool BTNimbleSerial::begin(const char *deviceName, bool isMaster, bool disableBLE, uint16_t rxQueueSize,
                            uint16_t txQueueSize)
 {
-    if (_ble == nullptr)
-        _ble = new BLESerial();
+    if (running)
+        return true;
 
-    logSetOutput(nullOutput);
-    logSetLevel(LOG_LEVEL_NONE);
-    BLE->setDiagnosticOutput(nullOutput);
-
-    BLE->setOnClientConnect([](const std::string &) {
-        if (linkCallback != nullptr)
-            linkCallback(true);
-    });
-    BLE->setOnClientDisconnect([](const std::string &, uint16_t) {
-        if (linkCallback != nullptr)
-            linkCallback(false);
-    });
-
-    // Library defaults otherwise: Mode::Fast link settings, no pairing (as the Bluedroid transport), 4 KB RX/TX rings
-    if (!BLE->begin(BLESerial::Mode::Fast, deviceName, BLESerial::Security::None))
+    // NimBLE defaults: no bonding, no MITM, IO capability none. As on Bluedroid, BLE uses no pairing
+    // (AT-BluetoothPairingMode applies to SPP).
+    if (!NimBLEDevice::init(deviceName))
         return false;
-    BLE->setPumpMode(BLESerial::PumpMode::Task); // ESP32: the library's own task moves TX data
+
+    server = NimBLEDevice::createServer();
+    server->setCallbacks(&linkCallbacks, false); // Static object: the library must not delete it
+    server->advertiseOnDisconnect(true);         // As ESP32_BleSerial: advertise again after a disconnect
+
+    // Standard Nordic UART Service
+    NimBLEService *service = server->createService(BLE_NUS_SERVICE_UUID);
+    NimBLECharacteristic *rx =
+        service->createCharacteristic(BLE_NUS_RX_UUID, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR);
+    NimBLECharacteristic *tx = service->createCharacteristic(BLE_NUS_TX_UUID, NIMBLE_PROPERTY::NOTIFY);
+
+    rxStream.setRxOverflowCallback(rxOverflow);
+    if (!rxStream.begin(rx, 0, NUS_RX_BUFFER_SIZE) || !txStream.begin(tx, NUS_TX_BUFFER_SIZE, 0) || !server->start())
+    {
+        rxStream.end();
+        txStream.end();
+        NimBLEDevice::deinit(true);
+        server = nullptr;
+        return false;
+    }
+
+    // Advertising as on Bluedroid (Arduino BLEAdvertising used by ESP32_BleSerial): NUS UUID and the preferred
+    // connection interval range in the advertisement, the name in the scan response
+    NimBLEAdvertising *advertising = NimBLEDevice::getAdvertising();
+    advertising->enableScanResponse(true);
+    advertising->addServiceUUID(BLE_NUS_SERVICE_UUID);
+    advertising->setPreferredParams(0x12, 0x40);
+    advertising->setName(deviceName);
+    if (!advertising->start())
+    {
+        end();
+        return false;
+    }
+
+    running = true;
     return true;
 }
 
 void BTNimbleSerial::end()
 {
-    if (_ble)
-        BLE->end();
+    if (server == nullptr)
+        return;
+    NimBLEDevice::getAdvertising()->stop();
+    // Streams first: they hand the characteristics' callbacks back and release their buffers and NimBLE events
+    rxStream.end();
+    txStream.end();
+    NimBLEDevice::deinit(true); // Drops the client, deletes the server and services
+    server = nullptr;
+    running = false;
 }
 
-// The advertised name is set by begin(); BLE-only mode does not rename later (only SPP renames)
+// The GAP name and the advertised name; advertising restarts so scanners see it
 bool BTNimbleSerial::setName(const char *deviceName)
 {
-    return (_ble != nullptr);
+    if (!running)
+        return false;
+    if (!NimBLEDevice::setDeviceName(deviceName))
+        return false;
+    NimBLEAdvertising *advertising = NimBLEDevice::getAdvertising();
+    advertising->setName(deviceName);
+    if (!connected())
+    {
+        advertising->stop();
+        advertising->start();
+    }
+    return true;
 }
 
 bool BTNimbleSerial::connected()
 {
-    return _ble && BLE->isConnected();
+    return running && (server->getConnectedCount() > 0);
 }
 
+// ATH
 bool BTNimbleSerial::disconnect()
 {
-    return _ble && BLE->isConnected() && BLE->disconnectClient();
+    if (!connected())
+        return false;
+    for (uint16_t handle : server->getPeerDevices())
+        server->disconnect(handle);
+    return true;
 }
 
 void BTNimbleSerial::setTimeout(unsigned long timeout)
 {
-    if (_ble)
-        BLE->setTimeout(timeout);
+    _timeout = timeout;
 }
 
 int BTNimbleSerial::available()
 {
-    return _ble ? BLE->available() : 0;
+    return rxStream.available();
 }
 
 size_t BTNimbleSerial::readBytes(uint8_t *buffer, size_t bufferSize)
 {
-    if ((_ble == nullptr) || (bufferSize == 0))
-        return 0;
-    int count = BLE->read(buffer, bufferSize);
-    return (count > 0) ? count : 0;
+    return rxStream.read(buffer, bufferSize); // Non-blocking
 }
 
 int BTNimbleSerial::read()
 {
-    return _ble ? BLE->read() : -1;
+    return rxStream.read();
 }
 
-// Library write(): bounded blocking enqueue (waits up to its write timeout for space), returns bytes accepted
+// Bytes the stream accepted: 0 until the client subscribes to TX, fewer than size when the buffer is full. The bridge
+// keeps and retries the rest (bluetoothBleWrite).
 size_t BTNimbleSerial::write(const uint8_t *buffer, size_t size)
 {
-    return _ble ? BLE->write(buffer, size) : 0;
+    return txStream.write(buffer, size);
 }
 
 size_t BTNimbleSerial::write(uint8_t value)
 {
-    return _ble ? BLE->write(value) : 0;
+    return txStream.write(&value, 1);
 }
 
+// Wait (up to AT-BluetoothTimeout) until the stream has handed its buffer to NimBLE. Not NimBLEStreamServer::flush():
+// that one sends from the calling task while the library's own drain event may send the same bytes from the NimBLE
+// host task.
 void BTNimbleSerial::flush()
 {
-    if (_ble)
-        BLE->flush();
+    unsigned long start = millis();
+    while (txStream.ready() && (txStream.availableForWrite() < (int)NUS_TX_BUFFER_SIZE) && (millis() - start < _timeout))
+        delay(1);
 }
 
 const char *BTNimbleSerial::stackName()
@@ -128,7 +201,7 @@ const char *BTNimbleSerial::stackName()
 
 const char *BTNimbleSerial::libraryName()
 {
-    return "BLE Serial - NUS 2.2.0";
+    return "NimBLE-Arduino 2.6.1 NimBLEStreamServer";
 }
 
 void BTNimbleSerial::setLinkCallback(BleLinkCallback callback)
@@ -136,21 +209,28 @@ void BTNimbleSerial::setLinkCallback(BleLinkCallback callback)
     linkCallback = callback;
 }
 
+// Connected and subscribed to TX notifications (NimBLEStreamServer tracks the subscriber)
 bool BTNimbleSerial::readyForData()
 {
-    return _ble && BLE->isSubscribed();
+    return txStream.ready();
 }
 
 void BTNimbleSerial::printStatus()
 {
-    if (_ble == nullptr)
-        return;
-    systemPrintf("  BLE (%s, %s): %s%s  MTU: %u  TX queued: %u\r\n", stackName(), libraryName(),
-                 BLE->isConnected() ? "connected" : "not connected", BLE->isSubscribed() ? ", subscribed" : "",
-                 (unsigned)BLE->getMtu(), (unsigned)BLE->getTxUsed());
-    systemPrintf("  BLE bytes sent: %lu  received: %lu  TX dropped: %lu  RX dropped: %lu\r\n",
-                 (unsigned long)BLE->getBytesTx(), (unsigned long)BLE->getBytesRx(), (unsigned long)BLE->getTxDrops(),
-                 (unsigned long)BLE->getRxDrops());
+    std::vector<uint16_t> peers;
+    if (running)
+        peers = server->getPeerDevices();
+    if (peers.empty())
+        systemPrintf("  BLE (%s, %s): not connected\r\n", stackName(), libraryName());
+    else
+        systemPrintf("  BLE (%s, %s): connected%s, MTU %u\r\n", stackName(), libraryName(),
+                     txStream.ready() ? ", subscribed" : ", not subscribed to TX",
+                     (unsigned)server->getPeerMTU(peers.front()));
+    if (running)
+        systemPrintf("  BLE buffers: TX %d/%lu bytes queued, RX %d/%lu bytes waiting, RX bytes dropped (full, oldest "
+                     "first): %lu\r\n",
+                     (int)NUS_TX_BUFFER_SIZE - txStream.availableForWrite(), (unsigned long)NUS_TX_BUFFER_SIZE,
+                     rxStream.available(), (unsigned long)NUS_RX_BUFFER_SIZE, (unsigned long)rxDroppedBytes);
 }
 
 #endif // BRIDGE_BLE_STACKS & 2

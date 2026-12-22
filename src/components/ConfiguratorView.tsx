@@ -258,7 +258,7 @@ export const ConfiguratorView: React.FC<ConfiguratorViewProps> = ({ onApplied })
                   className="w-full bg-slate-950 border border-slate-800 rounded px-2.5 py-1.5 font-mono text-slate-200 focus:outline-none focus:border-red-500 disabled:opacity-50"
                 >
                   <option value={0}>0 - Bluedroid (ESP32_BleSerial, default)</option>
-                  <option value={1}>1 - NimBLE (BLE Serial - NUS)</option>
+                  <option value={1}>1 - NimBLE (NimBLEStreamServer)</option>
                 </select>
                 <span className="text-[10px] text-slate-500">
                   AT-BleStack, applied after ATW + ATZ. NimBLE only with Radio Protocol 1 (BLE); SPP needs Bluedroid.

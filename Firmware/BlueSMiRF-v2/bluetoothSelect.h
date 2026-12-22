@@ -7,8 +7,8 @@
                      Original ESP32 only.
     BTLESerial       BLE Nordic UART Service on Bluedroid: ESP32_BleSerial 3.0.1 BleBufferedSerial, used as
                      RTK Everywhere v3.5 uses it. Default BLE transport; the only one next to SPP.
-    BTNimbleSerial   BLE Nordic UART Service on NimBLE: "BLE Serial - NUS" (uutzinger) on NimBLE-Arduino.
-                     Optional, BLE-only mode, see bluetoothNimble.h.
+    BTNimbleSerial   BLE Nordic UART Service on NimBLE: NimBLE-Arduino 2.6.1's own NimBLEStreamServer, one stream
+                     per NUS characteristic. Optional, BLE-only mode, see bluetoothNimble.h.
 
   BLE comes from maintained libraries used as normal dependencies; this file only adapts them to the interface.
   SPP and BLE can run at once on Bluedroid (BLUETOOTH_RADIO_SPP_AND_BLE), as in RTK Everywhere.
@@ -31,10 +31,6 @@
 extern void systemPrintln(const char *value);
 extern void systemPrintf(const char *format, ...);
 
-// Nordic UART Service, same UUIDs as RTK Everywhere (BLE_SERVICE_UUID / BLE_RX_UUID / BLE_TX_UUID)
-#define BLE_NUS_SERVICE_UUID "6e400001-b5a3-f393-e0a9-e50e24dcca9e"
-#define BLE_NUS_RX_UUID "6e400002-b5a3-f393-e0a9-e50e24dcca9e"
-#define BLE_NUS_TX_UUID "6e400003-b5a3-f393-e0a9-e50e24dcca9e"
 
 #if BRIDGE_HAS_CLASSIC_BT
 
@@ -195,9 +191,22 @@ class BTLESerial : public BTBleInterface, public BleBufferedSerial
         return BleBufferedSerial::read();
     }
 
+    // The bridge hands over 512-byte frames. Pass them on one packet at a time and stop once the link-down callback
+    // has run: the library caches its packet size and resets it only in its disconnect handler, so a size read while
+    // a client leaves can stick to the next connection (docs/BLUETOOTH.md, BleBufferedSerial limits). This only
+    // narrows that window; the cache is private to the library.
     size_t write(const uint8_t *buffer, size_t size)
     {
-        return BleBufferedSerial::write(buffer, size);
+        size_t done = 0;
+        while ((done < size) && _linkUp)
+        {
+            size_t packet = maxBleTransferSize(); // Below MIN_MTU the library takes nothing and returns 0
+            size_t written = BleBufferedSerial::write(&buffer[done], min(packet, size - done));
+            if (written == 0)
+                break;
+            done += written;
+        }
+        return done;
     }
 
     size_t write(uint8_t value)
@@ -222,7 +231,8 @@ class BTLESerial : public BTBleInterface, public BleBufferedSerial
 
     void setLinkCallback(BleLinkCallback callback)
     {
-        BleBufferedSerial::setConnectCallback(callback);
+        _bridgeCallback = callback;
+        BleBufferedSerial::setConnectCallback(onLink);
     }
 
     // The library does not report subscriptions; it sends once the peer MTU is 55 or more (MTU - 5 >= 50)
@@ -241,6 +251,17 @@ class BTLESerial : public BTBleInterface, public BleBufferedSerial
         else
             systemPrintf("  BLE (%s, %s): not connected\r\n", stackName(), libraryName());
     }
+
+  private:
+    // Link state from the library's connect callback (Bluedroid task), then the bridge's own callback
+    static void onLink(bool connected)
+    {
+        _linkUp = connected;
+        if (_bridgeCallback != nullptr)
+            _bridgeCallback(connected);
+    }
+    static inline volatile bool _linkUp = false;
+    static inline BleLinkCallback _bridgeCallback = nullptr;
 };
 
 #endif // BRIDGE_HAS_BLUEDROID

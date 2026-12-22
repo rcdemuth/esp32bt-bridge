@@ -113,17 +113,40 @@ def cmd_list():
         print(f"{hashlib.sha256(der_of(block)).hexdigest()}  {label}")
 
 
-def certifi_roots():
+def mozilla_store():
+    """{name: (certificate, pem_block)} for every root in certifi (the Mozilla store).
+
+    The name is the subject common name. A root with no CN uses its organization; a CN that is already taken (two
+    "GlobalSign" roots) gets the serial number appended, so each name is unique and stable for a given certifi
+    version. Roots that cryptography cannot parse are skipped (it warns that some Mozilla roots with non-positive
+    serial numbers will be rejected in a future release; none of them is a GitHub root).
+    """
+    import warnings
+
     import certifi
     from cryptography import x509
 
-    found = {}
+    store = {}
     for block in CERT_RE.findall(open(certifi.where()).read()):
-        cert = x509.load_pem_x509_certificate(block.encode())
-        names = [a.value for a in cert.subject if a.oid == x509.NameOID.COMMON_NAME]
-        if names:
-            found[names[0]] = block
-    return found
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                cert = x509.load_pem_x509_certificate(block.encode())
+                attrs = {a.oid: a.value for a in cert.subject}
+                serial = cert.serial_number
+        except Exception:  # noqa: BLE001 - unparsable root, cannot be a pinned one
+            continue
+        name = attrs.get(x509.NameOID.COMMON_NAME) or attrs.get(x509.NameOID.ORGANIZATION_NAME)
+        if not name:
+            continue
+        if name in store:
+            name = f"{name} (serial {serial:x})"
+        store[name] = (cert, block)
+    return store
+
+
+def certifi_roots():
+    return {name: block for name, (_cert, block) in mozilla_store().items()}
 
 
 def cmd_build(names, notes=None):

@@ -36,11 +36,9 @@ LIBRARIES=(
   # BLE on Bluedroid: BleBufferedSerial, as RTK Everywhere v3.5. RTKE installs sparkfun/ESP32_BleSerial from git
   # (unpinned); its code is identical to ESP32_BleSerial 3.0.1 (upstream merged SparkFun's changes). MIT.
   "ESP32_BleSerial@3.0.1"
-  # BLE on NimBLE (BLE-only mode; bluesmirf-v2 and *-nimble targets): NUS library + NimBLE host. All Apache-2.0/MIT.
+  # BLE on NimBLE (BLE-only mode; bluesmirf-v2 and *-nimble targets): NimBLE host and its own NimBLEStreamServer
+  # (added in 2.4.0, 2026-03-20). Apache-2.0. Used unmodified; configured only by NIMBLE_FLAGS below.
   "NimBLE-Arduino@2.6.1"
-  "BLE Serial - NUS@2.2.0"
-  "UUtzinger_RingBuffer@2.1.1"
-  "UUtzinger_logger@3.0.0"
 )
 ARDUINO_CLI_VERSION="1.6.1"
 DEFAULT_TARGET="bluesmirf-v2"
@@ -58,9 +56,10 @@ BOARD_TARGETS=(bluesmirf-v2 esp32-devkit esp32s3-devkit esp32c3-devkit esp32c6-d
                esp32-devkit-nimble esp32s3-devkit-nimble esp32c3-devkit-nimble esp32c6-devkit-nimble)
 
 # NimBLE-Arduino configuration (passed to C and C++ files): peripheral only, one connection (the bridge serves one
-# BLE client, like the Bluedroid build), more mbufs so several MTU-sized notifications can be in flight.
+# BLE client, like the Bluedroid build), more mbufs so several MTU-sized notifications can be in flight, preferred
+# ATT MTU 517 (what Bluedroid answers with; NimBLEStream also sizes its notification buffer from it).
 # Configured through NimBLE-Arduino's documented CONFIG_BT_NIMBLE_* defines; the library itself is not edited.
-NIMBLE_FLAGS="-DCONFIG_BT_NIMBLE_ROLE_CENTRAL_DISABLED -DCONFIG_BT_NIMBLE_ROLE_OBSERVER_DISABLED -DCONFIG_BT_NIMBLE_MAX_CONNECTIONS=1 -DCONFIG_BT_NIMBLE_MSYS1_BLOCK_COUNT=24"
+NIMBLE_FLAGS="-DCONFIG_BT_NIMBLE_ROLE_CENTRAL_DISABLED -DCONFIG_BT_NIMBLE_ROLE_OBSERVER_DISABLED -DCONFIG_BT_NIMBLE_MAX_CONNECTIONS=1 -DCONFIG_BT_NIMBLE_MSYS1_BLOCK_COUNT=24 -DCONFIG_BT_NIMBLE_ATT_PREFERRED_MTU=517"
 TOOL_TARGETS=(HardwareTest Buttons SerialToSerialBT)
 
 log() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }

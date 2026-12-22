@@ -37,9 +37,15 @@ class BTSerialInterface
 
 typedef void (*BleLinkCallback)(bool connected);
 
+// Nordic UART Service, same UUIDs as RTK Everywhere (BLE_SERVICE_UUID / BLE_RX_UUID / BLE_TX_UUID), used by both BLE
+// transports. RX: the phone writes (phone -> bridge UART). TX: the bridge notifies (bridge UART -> phone).
+#define BLE_NUS_SERVICE_UUID "6e400001-b5a3-f393-e0a9-e50e24dcca9e"
+#define BLE_NUS_RX_UUID "6e400002-b5a3-f393-e0a9-e50e24dcca9e"
+#define BLE_NUS_TX_UUID "6e400003-b5a3-f393-e0a9-e50e24dcca9e"
+
 // BLE transports add what ATI and the link state machine need. Each is a thin adapter over a library:
 //   BTLESerial     Bluedroid, ESP32_BleSerial BleBufferedSerial (bluetoothSelect.h)
-//   BTNimbleSerial NimBLE, BLE Serial - NUS (uutzinger Arduino_BLESerial) (bluetoothNimble.h)
+//   BTNimbleSerial NimBLE, NimBLE-Arduino 2.6.1 NimBLEStreamServer (bluetoothNimble.h)
 class BTBleInterface : public BTSerialInterface
 {
   public:

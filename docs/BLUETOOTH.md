@@ -19,7 +19,7 @@ Throughput figures are arithmetic from protocol and library parameters, not meas
 | ESP32 Arduino core | 2.0.11 (failed on 3.x) | **3.0.7** (ESP-IDF 5.1), the core SparkFun RTK Everywhere v3.5 builds with |
 | Classic SPP | SparkFun's BlueSMiRF copy of BluetoothSerial (core 2.0.x era) | **RTK Everywhere v3.5 copy** of BluetoothSerial (core 3.0.7 based) + small patches |
 | BLE (default, Bluedroid) | ESP32_BleSerial 1.0.4 `BleSerial` | **ESP32_BleSerial 3.0.1 `BleBufferedSerial`**, wired as RTK Everywhere v3.5 does |
-| BLE (optional, NimBLE) | none | **BLE Serial - NUS 2.2.0** (uutzinger) on **NimBLE-Arduino 2.6.1**, BLE-only mode |
+| BLE (optional, NimBLE) | none | **NimBLE-Arduino 2.6.1 `NimBLEStreamServer`** (the library's own stream class), BLE-only mode |
 | Radio modes | SPP **or** BLE (`AT-BluetoothType` 0/1) | SPP, BLE, off, **SPP + BLE at once** (0/1/2/3) |
 | BLE LED | ESP32_BleSerial 2.0.1's `begin(name)` drove GPIO13 (the BlueSMiRF CONNECT LED) | `led_pin` -1 (as RTK Everywhere since v2.1) |
 | BLE disconnect | No-op | Works (`ATH`), through the libraries' public API |
@@ -39,7 +39,7 @@ handling from RTK Everywhere v2.x (polled `bluetoothUpdate()`, SPP-only PIN setu
              UART (Serial0)                         Bluetooth
   host  <-->  serialReadTask  -> serialReceiveBuffer -> btWriteTask -> bluetoothWrite() --+--> SPP: BluetoothSerial (RTKE copy)
               serialWriteTask <- serialTransmitBuffer <- btReadTask <- bluetoothRead()  <-+--> BLE: BleBufferedSerial (Bluedroid)
-                                                                                           |    or BLE Serial - NUS (NimBLE)
+                                                                                           |    or NimBLEStreamServer (NimBLE)
 ```
 
 The bridge tasks, buffers, escape sequences and AT command interface are the BlueSMiRF ones. Only the transports
@@ -80,6 +80,7 @@ Wiring details (all through public API, the library is not modified):
 | A 10-packet send queue; when it is full, `flush()` logs "BLE queue full, dropping packet" and the packet is lost. `write()` still reports every byte as written. | Bursts larger than 10 packets that arrive faster than the queue drains are lost (10 x 180 B = 1.8 KB at iOS's usual MTU 185). There is no backpressure to the UART/RTS on BLE. |
 | `write()` sends nothing until the peer MTU is 55 or more (it checks MTU - 5 >= 50). | A central that never asks for a larger MTU receives nothing. iOS (185) and SW Maps/nRF Connect on Android (247 or more) negotiate larger MTUs. The firmware counts such bytes as "not accepted" in `ATI`. |
 | After each notification the send task waits 20 ms. | At most one packet per 20 ms: 9,000 B/s at MTU 185, about 12,100 B/s at MTU 247, 25,600 B/s at MTU 517. |
+| The packet size is cached and reset only in the library's disconnect handler, and the Arduino BLE server removes the client after that handler runs. A write running while a client leaves can cache the old client's size again; the next client then gets packets sized for the old MTU, which the Arduino BLE library truncates. | Needs a phone to disconnect in the middle of a write. The adapter writes one packet at a time and stops as soon as the library's disconnect callback has run, which narrows that window to part of one packet; it cannot reset the private cache. If a session ever delivers garbled data, disconnecting (`ATH`) resets it. Worth reporting upstream. |
 | The TX characteristic also has the "write without response" property. | RTK Everywhere removes it with a `sed` on the installed library ("remove the BLE multiple write characteristics"); this repo does not edit libraries. Apps that write corrections to the RX characteristic (the NUS rule) are not affected. |
 
 GNSS NMEA output is a few hundred bytes per epoch: roughly 250 B/s at 1 Hz for GGA+RMC+GSA+VTG, 1.2 KB/s at 1 Hz with
@@ -87,30 +88,83 @@ full multi-constellation GSV, 6 KB/s at 5 Hz with everything. That is well insid
 10 Hz (about 12 KB/s) is at the limit: reduce GSV, use SPP, or use the NimBLE option. RTCM corrections go the other way
 (phone -> bridge), which these limits do not affect.
 
-### BLE on NimBLE (optional, BLE-only mode): BLE Serial - NUS on NimBLE-Arduino
+### BLE on NimBLE (optional, BLE-only mode): NimBLE-Arduino's NimBLEStreamServer
 
-For BLE-only operation the firmware can use NimBLE instead of Bluedroid, through two maintained libraries:
-**NimBLE-Arduino 2.6.1** (h2zero, Apache-2.0, released 2026-12-20) and **BLE Serial - NUS 2.2.0** (Urs Utzinger,
-[uutzinger/Arduino_BLESerial](https://github.com/uutzinger/Arduino_BLESerial), MIT, released 2026-12-19) with its
-helpers UUtzinger_RingBuffer 2.1.1 and UUtzinger_logger 3.0.0 (MIT). The adapter is `bluetoothNimble.cpp`.
+For BLE-only operation the firmware can use NimBLE instead of Bluedroid. The only library is **NimBLE-Arduino 2.6.1**
+(h2zero, Apache-2.0, tag dated 2026-12-20), pinned in `build.sh` and used unmodified. Its own **`NimBLEStreamServer`**
+class (`src/NimBLEStream.h/.cpp`) does the serial part (Robert's choice, 2026-12-22: it ships with NimBLE-Arduino
+itself, so no extra wrapper library). The class is new: it first shipped in NimBLE-Arduino 2.4.0 (2026-03-20), and
+2.5.0 to 2.6.1 changed it only slightly (Arduino header detection, the `availableForWrite()` signature). This
+repository has not seen it tested on hardware with GNSS apps; TESTING.md step 4N does that.
 
-What the library gives the bridge (from its source):
-* Nordic UART Service with the same UUIDs; RX characteristic Write + Write Without Response; TX Notify.
-* Notifications sized from the **negotiated** MTU (works at MTU 23), retried on NimBLE congestion
-  (`BLE_HS_ENOMEM`, `EBUSY`) with adaptive pacing; queued data cleared when a link ends.
-* `write()` is a bounded blocking enqueue (250 ms) that returns the bytes accepted. The bridge retries the rest
-  while the client stays subscribed, so the UART side gets **backpressure instead of drops** on NimBLE.
-* `disconnectClient()` for `ATH`, connect/disconnect hooks, statistics (bytes, drops, MTU, queue) for `ATI`.
-* Its diagnostics default to `Serial`, which is the bridged UART here, so the adapter sends them to a null output.
+**How the Nordic UART Service is built** (`bluetoothNimble.cpp`, NimBLE-Arduino calls only):
+
+| Attribute | UUID | Properties | Stream attached |
+|---|---|---|---|
+| Service | `6E400001-B5A3-F393-E0A9-E50E24DCCA9E` | | |
+| RX (phone -> bridge UART) | `6E400002-B5A3-F393-E0A9-E50E24DCCA9E` | Write, Write Without Response | receive-only `NimBLEStreamServer`, `begin(rx, 0, 4096)` |
+| TX (bridge UART -> phone) | `6E400003-B5A3-F393-E0A9-E50E24DCCA9E` | Notify (NimBLE adds the CCCD) | send-only `NimBLEStreamServer`, `begin(tx, 2048, 0)` |
+
+The glue creates the service and both characteristics itself with `NimBLEServer::createService()` and
+`createCharacteristic()`, then attaches one stream to each with `begin(NimBLECharacteristic*, txBufSize, rxBufSize)`.
+It does not use `begin(svcUuid, chrUuid)`: that overload creates a single characteristic for both directions, which
+is not the NUS layout GNSS apps look for (the library's example also uses 6E400002 for both).
+
+Checked in the 2.6.1 source before relying on it:
+* `begin(chr, txBufSize, rxBufSize)` creates an RX buffer only if the characteristic has Write or Write Without
+  Response, and a TX buffer only if it has Notify. So the RX stream has no TX buffer and the TX stream no RX buffer.
+* `ready()`: a receive-only stream is ready as soon as it has begun (no subscriber needed), so `pushRx()` stores every
+  write from the phone. A send-only stream is ready only while a client is subscribed: `onSubscribe` stores the
+  subscriber's connection handle and clears it on unsubscribe; on disconnect NimBLE reports the end of the
+  subscription (`BLE_GAP_SUBSCRIBE_REASON_TERM`, from `ble_gatts_connection_broken()`) before it deletes the
+  connection, and `ready()` also checks that the connection still exists (`ble_gap_conn_find()`). One subscriber at a
+  time; the firmware allows one connection.
+* `write()` returns the bytes copied into the TX buffer: 0 until a client subscribes, fewer than requested when the
+  buffer is full. The NimBLE host task sends the buffer as notifications of the **negotiated** MTU - 3 (so it works
+  at MTU 23). When NimBLE is out of buffers (`BLE_HS_ENOMEM`, or 2 or fewer free mbufs) it keeps the data and retries
+  after 5 ms. Data the stack refuses for another reason stays queued until the next write.
+* `pushRx()` calls the overflow callback when a write from the phone does not fit. The ring buffer lock is a FreeRTOS
+  recursive mutex, so the callback can read `available()`.
+* `NimBLEStreamServer::flush()` is not used: it sends from the calling task while the library's drain event may send
+  from the NimBLE host task, which could send the same bytes twice. The glue's `flush()` (used before `ATH` and when
+  Bluetooth stops) waits until the TX buffer is empty instead, up to `AT-BluetoothTimeout`.
+
+**Buffer sizes and RX overflow policy:**
+* **TX 2,048 bytes** (bridge UART -> phone): four of the bridge's 512-byte frames, about eight full notifications at
+  MTU 247, and one epoch of full multi-constellation NMEA at 1 Hz (about 1.2 KB). Whatever the stream does not accept
+  stays in the bridge's own `serialReceiveBuffer` and is retried while the client is subscribed
+  (`bluetoothBleWrite()`), so the UART side gets **backpressure instead of drops**, and with `AT-FlowControl=1` RTS.
+  A larger stream buffer would only add latency.
+* **RX 4,096 bytes** (phone -> bridge UART, RTCM corrections): the same size as ESP32_BleSerial's receive buffer on
+  Bluedroid. `btReadTask` moves it to the UART buffers continuously, so it only has to absorb a burst of corrections.
+* **RX overflow: drop the oldest buffered bytes** (`setRxOverflowCallback` returning `DROP_OLDER_DATA`). That is what
+  ESP32_BleSerial's ring buffer does on Bluedroid, newer corrections are worth more than older ones, and an overflow
+  breaks an RTCM frame either way (the receiver discards it on its CRC). The library default (`DROP_NEW_DATA`) would
+  drop the whole new write instead. Dropped bytes are counted and shown by `ATI`.
+
+**Same behavior as the Bluedroid mode:**
+
+| | Bluedroid (BleBufferedSerial) | NimBLE (NimBLEStreamServer glue) |
+|---|---|---|
+| Device name | Broadcast name (`...-BLE`), in the scan response | Same |
+| Advertising | NUS UUID and connection interval range 0x12-0x40; restarts after a disconnect | Same |
+| Pairing | None (`AT-BluetoothPairingMode` applies to SPP) | None: NimBLE defaults, no bonding, no MITM, no I/O (Just Works if a phone asks) |
+| MTU offered | 517 (ESP-IDF 5.1 Bluedroid `GATT_MAX_MTU_SIZE`) | 517 (`CONFIG_BT_NIMBLE_ATT_PREFERRED_MTU` in `build.sh`) |
+| Data below MTU 55 | None | Yes, MTU - 3 per notification |
+| Connection state, CONNECT LED | Library connect callback | `NimBLEServerCallbacks::onConnect` / `onDisconnect` |
+| `ATH` | Arduino `BLEServer::disconnect()` | `NimBLEServer::disconnect()` |
+| `ATI` | Connected, packet size | Connected, subscribed, MTU, TX queued, RX waiting, RX bytes dropped |
+| TX buffer full | Packet dropped (`write()` reports every byte) | `write()` returns fewer bytes; the bridge retries (backpressure) |
+| RX buffer | 4,096 bytes, overwrites the oldest | 4,096 bytes, drops the oldest |
 
 Libraries considered and not used:
-* **afpineda/NuS-NimBLE-Serial 4.2.1** (Dec 2025). License is Creative Commons Attribution 4.0, which allows
-  redistribution with attribution but is not a software license. Its `write()` cuts data into chunks of
-  `NimBLEDevice::getMTU()`, which is NimBLE's *preferred* MTU (255), not the negotiated one; NimBLE truncates every
-  ATT packet to the negotiated MTU (`ble_att_truncate_to_mtu()`), so writes larger than the phone's MTU - 3 lose bytes
-  silently. Its RX characteristic has no Write Without Response.
-* **senseshift/arduino-ble-serial 1.2.2** (MIT, Dec 2025). `write()` sets the characteristic value without chunking
-  and `write(byte)` overwrites the previous byte until `flush()`; it is a thin wrapper, not a bridge transport.
+* **afpineda/NuS-NimBLE-Serial 4.2.1**: licensed Creative Commons Attribution 4.0, not a software license; not added
+  (Robert, 2026-12-22). Its `write()` also chunks by `NimBLEDevice::getMTU()`, NimBLE's *preferred* MTU, not the
+  negotiated one.
+* **uutzinger "BLE Serial - NUS" 2.2.0** (MIT): an earlier revision of PR #5 used it; replaced by NimBLE-Arduino's
+  own `NimBLEStreamServer` on Robert's direction (no wrapper library on top of NimBLE-Arduino).
+* **senseshift/arduino-ble-serial 1.2.2** (MIT): `write()` sets the characteristic value without chunking; not a
+  bridge transport.
 
 #### Runtime or build-time choice
 
@@ -212,20 +266,22 @@ BLE uses no pairing or encryption on either stack (as ESP32_BleSerial and RTK Ev
 * SPP: `bluetoothWrite()` returns only when the SPP library took every byte or the link dropped, so a slow link fills
   `serialReceiveBuffer` and, with `AT-FlowControl=1`, de-asserts RTS.
 * BLE on Bluedroid: one write per frame into BleBufferedSerial (limits above; no backpressure).
-* BLE on NimBLE: the frame is retried while the client is subscribed (backpressure).
+* BLE on NimBLE: `write()` returns the bytes the stream accepted; the rest of the frame is kept and retried while
+  the client is subscribed (backpressure).
 * Bytes a BLE library did not take are counted in `ATI` ("not accepted by the library").
 * Flow control pins are GPIOs under firmware control (`AT-CtsPin`, `AT-RtsPin` on generic boards).
 
 Buffer sizes (defaults sized for the BlueSMiRF's PSRAM; clamped without PSRAM): UART driver RX 500 KB (16 KB),
 UART -> Bluetooth `AT-SerialReceiveBufferSize` 500 KB (32 KB), Bluetooth -> UART `AT-SerialTransmitBufferSize` 500 KB
 (16 KB), SPP RX queue `AT-BluetoothRxSize` 10 KB (4 KB), SPP TX queue `AT-BluetoothTxSize` 10,240 packets (512). The
-BLE libraries have their own fixed buffers (BleBufferedSerial: 4 KB RX, 10 packets TX; BLE Serial - NUS: 4 KB each).
+BLE libraries have their own buffers (BleBufferedSerial: 4 KB RX, 10 packets TX; NimBLEStreamServer as set up here: 4 KB RX,
+2 KB TX); `AT-BluetoothRxSize` and `AT-BluetoothTxSize` apply to SPP only.
 The serial buffer sizes apply at boot.
 
 Maximum rates: `AT-SerialSpeed` accepts 300 to 5,000,000 baud. The sustained rate is set by the Bluetooth link.
 SparkFun specifies the BlueSMiRF v2 for "duplex transmissions up to 921600bps" over SPP; not yet measured on this
 firmware (TESTING.md). BLE on Bluedroid: see the BleBufferedSerial limits above. BLE on NimBLE: bounded by the phone's
-connection interval and MTU; to be measured.
+connection interval and MTU (no fixed delay per notification); to be measured.
 
 ### Reconnects
 
@@ -245,8 +301,10 @@ and every TLS connection must chain to a root pinned in
 [`Firmware/BlueSMiRF-v2/certs/github-roots.pem`](../Firmware/BlueSMiRF-v2/certs/github-roots.pem). The firmware
 header `src/Ota/GithubRoots.h` is generated from that file (`python3 tools/github_roots.py header`; the host tests fail
 if they differ). One combined CA string serves every redirect hop (core 3.0.7's `WiFiClientSecure::setCACert` parses
-all certificates in it). If the check fails, nothing is installed and the unit prints: "TLS certificate check failed
-... Update over USB or wait for a release with new certificates". The SHA-256 check from the manifest stays on top.
+all certificates in it). If the certificate check fails (mbedTLS `X509_CERT_VERIFY_FAILED`), nothing is installed and the unit
+prints: "TLS certificate check failed ... Update over USB or wait for a release with new certificates". Other TLS
+failures (handshake timeout, connection closed, out of memory) print "TLS connection failed (network or memory error,
+not a certificate problem)" instead; nothing is installed either. The SHA-256 check from the manifest stays on top.
 mbedTLS in core 3.0.7 does not check certificate dates (`MBEDTLS_HAVE_TIME_DATE` off), so no clock sync is needed.
 
 Roots (checked with openssl and against the Mozilla store, certifi 2026.11.20, on 2026-12-22):
@@ -266,9 +324,15 @@ check will report it if GitHub's chain starts ending there.
 updates, that unit needs one USB flash (TESTING.md). [`.github/workflows/check-github-certs.yml`](../.github/workflows/check-github-certs.yml)
 runs weekly: it follows the real redirect chains (manifest URL and a real release asset, so a new asset host is
 caught), identifies each host's root by matching the top issuer against the Mozilla store, and compares with the
-pinned set. No change: one log line. A change: it updates the PEM and `certs/github-hosts.json`, regenerates the
-header, builds every target and runs the host tests, merges the update into main through a pull request, and opens
-an issue saying a new release is needed. It never publishes a release.
+pinned set. No change: one log line. A change: it opens an issue (saying whether devices need a new release: only if
+the pinned set grew), updates the PEM and `certs/github-hosts.json`, regenerates the header, builds every target and
+runs the host tests, merges the update into main through a pull request and links it in the issue. A root no host
+uses any more is reported but not removed automatically (one observation from one runner is not enough to drop a
+pin units may still need). A recorded host that has left GitHub's redirect chains and no longer answers is reported,
+not treated as an error. If any step fails, the run opens or comments on an issue with the run link. It never
+publishes a release. Opening the pull request needs the repository setting "Allow GitHub Actions to create and
+approve pull requests" (Settings > Actions > General); while it is off, the tested update stays on its
+`certs/update-...` branch and the issue says how to merge it.
 
 ## Known limits and follow-ups
 
@@ -277,6 +341,10 @@ an issue saying a new release is needed. It never publishes a release.
   20 ms per packet). Fallback if it proves unworkable: plain `BleSerial` from the same library (used by SparkFun's
   F9P firmware, SparkFun_RTK_Firmware v4.4); only after asking Robert.
 * BLE has no pairing/encryption option.
+* NimBLE option: `NimBLEStreamServer` is new (NimBLE-Arduino 2.4.0, March 2026) and not yet tested on hardware with
+  GNSS apps. When NimBLE runs out of buffers it retries every 5 ms (fixed in the library).
+* Debug builds (`DEBUG_LEVEL=error` or higher) let library `log_e` messages reach UART0, which is the bridged UART.
+  Release builds use `none`.
 * Core 3.3+/4.x: later.
 
 ## Experimental branches

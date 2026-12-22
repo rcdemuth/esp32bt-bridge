@@ -63,7 +63,9 @@ jobs:
           version: "1.6.1"
 
       - name: Host tests
-        run: ./build.sh test
+        run: |
+          python3 -m pip install --quiet certifi cryptography # Pinned roots vs the Mozilla store (test_certs.py)
+          ./build.sh test
 
       - name: Build every board
         run: ./build.sh boards
@@ -105,11 +107,16 @@ jobs:
           fi
           if gh release view "$TAG" >/dev/null 2>&1; then
             draft=$(gh release view "$TAG" --json isDraft -q .isDraft)
-            echo "Release $TAG exists (draft: $draft): replacing its assets"
-            if [[ "$draft" == "true" ]]; then
-              # Still a draft: point it at the commit these assets were built from. Draft state is left as is.
-              gh release edit "$TAG" --target "${GITHUB_SHA}"
+            if [[ "$draft" != "true" ]]; then
+              # Units download from published releases; replacing assets in place could serve a manifest that does
+              # not match the binary during the upload. A published release is never changed here.
+              echo "::error::Release $TAG is already published. Its assets are not replaced; use a new tag."
+              exit 1
             fi
+            # Still a draft: point it at the commit these assets were built from and replace the assets. It stays a
+            # draft (publishing is a manual step).
+            echo "Draft release $TAG exists: replacing its assets"
+            gh release edit "$TAG" --target "${GITHUB_SHA}"
             gh release upload "$TAG" release/* --clobber
           else
             gh release create "$TAG" "${flags[@]}" release/*

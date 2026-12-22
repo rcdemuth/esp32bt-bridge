@@ -67,10 +67,8 @@ void btReadTask(void *e)
                 else // This is just a character in the stream, ignore
                 {
                     // Pass any escape characters that turned out to not be a complete escape sequence
-                    // These are remote (Bluetooth) escape characters, so replay btEscapeCharacter ('+' by default),
-                    // not the local serial escapeCharacter ('$'), otherwise the data stream is corrupted.
                     while (remoteEscapeCharsReceived-- > 0)
-                        bluetoothSerialAddToOutputBuffer(settings.btEscapeCharacter);
+                        bluetoothSerialAddToOutputBuffer(settings.escapeCharacter);
 
                     // Pass byte to the output buffer, which will get sent to Serial.write
                     bluetoothSerialAddToOutputBuffer(incoming);
@@ -122,9 +120,7 @@ void btWriteTask(void *e)
         // If no new data arrives after X_ms, send out partial frame
         if ((bytesToSend > 0) && ((millis() - lastByteReceived_ms) > settings.serialPartialFrameTimeoutMs))
         {
-            // Match the full-frame path: only hand data to the radio when a link is up
-            if (bluetoothGetState() == BT_CONNECTED)
-                bluetoothWrite(btFrame, bytesToSend); // Send this chunk to BT radio
+            bluetoothWrite(btFrame, bytesToSend); // Send this chunk to BT radio
 
             bytesToSend = 0; // Start over
         }

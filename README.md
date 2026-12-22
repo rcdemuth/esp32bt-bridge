@@ -42,70 +42,25 @@ For compiled binaries of the firmware, please see [SparkFun BlueSMiRF ESP32 Firm
 
 
 
-esp32bt-bridge: what this repo adds
------------------------------------
-This repo is part of a DIY GNSS tool builder built on the SparkFun RTK ecosystem. It is based on the SparkFun BlueSMiRF v2 firmware and hardware, with local changes and a React companion app. Each part comes from a specific SparkFun upstream. The mapping, and the upstream commit or tag each part is synced to, is in **[docs/UPSTREAMS.md](docs/UPSTREAMS.md)**. Repo-level changes are in **[CHANGELOG.md](CHANGELOG.md)**.
-
-Building the firmware
----------------------
-### GitHub Codespaces (no local install)
-1. On GitHub: **Code -> Codespaces -> Create codespace on main**. The devcontainer installs arduino-cli, the pinned
-   ESP32 core (2.0.11) and the pinned libraries, which takes a few minutes the first time.
-2. In the terminal run:
-   ```bash
-   make                 # same as ./build.sh -> build/BlueSMiRF-v2/
-   ```
-3. Right-click `build/BlueSMiRF-v2/BlueSMiRF_Firmware_v1.1_FULL.bin` and choose **Download** to get it onto your computer for flashing.
-
-### Locally (Linux, macOS, WSL or Git Bash)
-Requirements: bash, curl and python3. `build.sh` installs arduino-cli into `.tools/` if it is not on your PATH.
-```bash
-./build.sh                  # default target: BlueSMiRF-v2 bridge firmware
-./build.sh all              # every firmware target under Firmware/
-./build.sh --list           # BlueSMiRF-v2, Buttons, HardwareTest, SerialToSerialBT, web
-./build.sh HardwareTest     # one target
-./build.sh web              # React companion app -> dist/ (needs Node 20+)
-FIRMWARE_VERSION_MAJOR=1 FIRMWARE_VERSION_MINOR=2 ./build.sh   # stamp a version
-```
-Every GitHub push also runs the **Build Firmware** workflow. Download the binaries from the run's **Artifacts** section.
-
-### Build outputs (`build/<target>/`)
-| File | Flash address | Use |
-|---|---|---|
-| `BlueSMiRF_Firmware_vX.Y_FULL.bin` | `0x0` | Merged image (bootloader, partitions, boot_app0, app). **Easiest: one file.** |
-| `BlueSMiRF_Firmware_vX.Y.bin` | `0x10000` | App only (OTA or update-in-place) |
-| `bootloader.bin` / `partitions.bin` / `boot_app0.bin` | `0x1000` / `0x8000` / `0xe000` | Individual images |
-
-Target settings (board, 8MB flash, PSRAM, the custom `Firmware/BlueSMiRF_Partitions.csv`) are in `Firmware/<target>/build.conf`. To add a new target, create `Firmware/<Name>/<Name>.ino` and, if needed, a `build.conf`.
-
-Flashing
---------
-Flashing needs a computer connected to the board's 6-pin serial header through a USB-to-serial adapter (FTDI, CH340 and similar). A Codespace cannot reach your USB ports. To enter the ESP32 bootloader, hold the PAIR button (GPIO0) while applying power, then release it.
-
-* **Browser (no install):** open https://espressif.github.io/esptool-js/ in Chrome or Edge, connect, and add
-  `BlueSMiRF_Firmware_vX.Y_FULL.bin` at address `0x0`. Then click Program.
-* **esptool (any OS):**
-  ```bash
-  pip install esptool
-  esptool.py --chip esp32 --port COM5 --baud 921600 write_flash 0x0 build/BlueSMiRF-v2/BlueSMiRF_Firmware_v1.1_FULL.bin
-  ```
-  (Use `/dev/ttyUSB0` or similar on Linux/macOS. `make flash PORT=/dev/ttyUSB0` does the same after a build.)
-* **Arduino IDE / VS Code task:** see `.vscode/tasks.json`. Use the settings from `Firmware/BlueSMiRF-v2/build.conf`.
-
-> **OTA note:** the `ATC`/`ATU` over-the-air update commands pull SparkFun's official BlueSMiRF binary
-> (`OTA_FIRMWARE_JSON_URL` in `BlueSMiRF-v2.ino`), which replaces this repo's custom firmware. Flash over USB to stay on this firmware.
-
 Repository Contents
 -------------------
 
-- **/.devcontainer** - GitHub Codespaces / devcontainer definition (arduino-cli, ESP32 core, Node)
-- **/.github/workflows** - `build-firmware.yml` (build every push, upload artifacts), `release-firmware.yml` (tagged releases). `*.yml.txt` are upstream SparkFun workflows kept for reference (disabled)
-- **/build.sh**, **/Makefile** - one-command multi-target builder
-- **/docs/UPSTREAMS.md** - which part of the repo comes from which SparkFun upstream, and the synced commit/tag
-- **/Firmware** - Firmware build targets: `BlueSMiRF-v2` (bridge firmware), plus the `Buttons`, `HardwareTest` and `SerialToSerialBT` test sketches. Also `BlueSMiRF_Partitions.csv` and the upstream `changelog.md`
-- **/Hardware** - KiCad design files (.kicad_pcb, .kicad_sch) for the JST, PTH and SMD (headers) variants
-  - **/Production** - Production panel files (.kicad_pcb, Gerbers, drill)
-- **/src**, **/public**, **index.html** - React companion app / emulator (see [README_WEBAPP.md](README_WEBAPP.md))
+- **/.github/workflows** - YAML files used for GitHub Actions and GitHub Pages/mkdocs
+- **/docs** - Online documentation files
+  - **/assets** - Folder containing all the file assets used for product documentation
+    - **/3d_model** - Exported 3D models from KiCad
+    - **/board_files** - Copy of design files used for product documentation
+    - **/component_documentation** - Datasheets and manuals for hardware components
+    - **/img** - Images for product documentation
+  - **/github** - Files stating how to contribute and filing issues for product
+  - **/javascript** - Folder containing custom javascript used for product documentation
+  - **/stylesheet** - Folder containing CSS files used forproduct documentation
+- **/Firmware** - Source code for SparkFun BlueSMiRF firmware as well as various feature unit tests
+- **/Hardware** - KiCad design files (.kicad_pcb, .kicad_sch)
+  - **/Production** - Production panel files (.kicad_pcb)
+- **/overrides** - Customization files used for product documentation
+  - **/.icons** - Icons used for product documentation
+  - **./partials** - Used for product documentation
 
 
 

@@ -1,0 +1,87 @@
+name: Build Firmware
+
+# Builds every board target and the BlueSMiRF test sketches with ./build.sh (the same command used locally and in
+# Codespaces), runs the host tests, and uploads the binaries as workflow artifacts.
+
+on:
+  push:
+    branches: ["**"]
+    tags-ignore: ["v*"] # Release tags are built by release-firmware.yml
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ESP32_CORE_VERSION: "3.0.7" # Keep in sync with build.sh
+
+jobs:
+  host-tests:
+    name: Host tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Run host tests
+        run: ./build.sh test
+
+  firmware:
+    name: Firmware (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [bluesmirf-v2, esp32-devkit, esp32s3-devkit, esp32c3-devkit, esp32c6-devkit, tools]
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Cache ESP32 core and libraries
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.arduino15
+            ~/Arduino/libraries
+          key: arduino-esp32-${{ env.ESP32_CORE_VERSION }}-${{ hashFiles('build.sh') }}
+
+      - name: Setup Arduino CLI
+        uses: arduino/setup-arduino-cli@v2
+        with:
+          version: "1.6.1"
+
+      - name: Build ${{ matrix.target }}
+        run: ./build.sh ${{ matrix.target }}
+
+      - name: Upload binaries
+        uses: actions/upload-artifact@v7
+        with:
+          name: esp32bt-bridge-${{ matrix.target }}
+          path: build/
+          if-no-files-found: error
+
+  web:
+    name: Companion web app
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+      - name: Build web app
+        run: ./build.sh web
+
+  devcontainer:
+    name: Codespaces devcontainer
+    runs-on: ubuntu-latest
+    # The devcontainer image only changes with these files; skip the slow image build otherwise
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request'
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build devcontainer and the BlueSMiRF target inside it
+        uses: devcontainers/ci@v0.3
+        with:
+          push: never
+          runCmd: ./build.sh bluesmirf-v2

@@ -147,59 +147,6 @@ void loadSettings()
     }
 }
 
-// Copy every v1 field; new fields keep their defaults. btType keeps its stored value (SPP stays SPP).
-void migrateSettingsV1(const SettingsV1 *old, Settings *now)
-{
-    *now = Settings(); // Defaults for everything added since v1
-
-    now->btConnectRetries = old->btConnectRetries;
-    now->btConnectTimeoutMs = old->btConnectTimeoutMs;
-    now->btEscapeCharacter = old->btEscapeCharacter;
-    memcpy(now->btNickname, old->btNickname, sizeof(now->btNickname));
-    memcpy(now->btPairedMac, old->btPairedMac, sizeof(now->btPairedMac));
-    memcpy(now->btPairedName, old->btPairedName, sizeof(now->btPairedName));
-    now->btPairOnStartup = old->btPairOnStartup;
-    memcpy(now->btPin, old->btPin, sizeof(now->btPin));
-    now->btReadTaskCore = old->btReadTaskCore;
-    now->btReadTaskPriority = old->btReadTaskPriority;
-    now->btRxSize = old->btRxSize;
-    now->btTimeout = old->btTimeout;
-    now->btTxSize = old->btTxSize;
-    now->btType = old->btType;
-    now->btWriteTaskCore = old->btWriteTaskCore;
-    now->btWriteTaskPriority = old->btWriteTaskPriority;
-
-    now->flowControl = old->flowControl;
-    now->invertCts = old->invertCts;
-    now->invertRts = old->invertRts;
-    now->serialPartialFrameTimeoutMs = old->serialPartialFrameTimeoutMs;
-    now->rtsStartSendingPercent = old->rtsStartSendingPercent;
-    now->serialReceiveBufferSize = old->serialReceiveBufferSize;
-    now->rtsStopSendingPercent = old->rtsStopSendingPercent;
-    now->baudRate = old->baudRate;
-    now->serialTransmitBufferSize = old->serialTransmitBufferSize;
-    now->uartReceiveBufferSize = old->uartReceiveBufferSize;
-    now->serialRxFullThreshold = old->serialRxFullThreshold;
-    now->serialTimeout = old->serialTimeout;
-    now->serialReadTaskPriority = old->serialReadTaskPriority;
-    now->serialReadTaskCore = old->serialReadTaskCore;
-    now->serialWriteTaskPriority = old->serialWriteTaskPriority;
-    now->serialWriteTaskCore = old->serialWriteTaskCore;
-
-    now->escapeCharacter = old->escapeCharacter;
-    now->maxEscapeCharacters = old->maxEscapeCharacters;
-    now->ledStyle = old->ledStyle;
-    now->maxCommandTime_ms = old->maxCommandTime_ms;
-    now->minEscapeTime_ms = old->minEscapeTime_ms;
-    now->psramThreshold = old->psramThreshold;
-    memcpy(now->wifiSsid, old->wifiSsid, sizeof(now->wifiSsid));
-    memcpy(now->wifiPassword, old->wifiPassword, sizeof(now->wifiPassword));
-
-    now->debugSerial = old->debugSerial;
-    now->debugBluetooth = old->debugBluetooth;
-    now->enableHeapReport = old->enableHeapReport;
-}
-
 // Single-core chips (ESP32-C3/C6) only have core 0
 BaseType_t taskCore(uint8_t requestedCore)
 {

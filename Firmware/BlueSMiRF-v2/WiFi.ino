@@ -125,6 +125,22 @@ void formatFirmwareVersion(uint8_t major, uint8_t minor, char *buffer, int buffe
     }
 }
 
+// The manifest "Board" this image updates from: board id, plus "-nimble" for NimBLE-only images, so an update
+// never replaces a NimBLE image with a Bluedroid one or the reverse
+const char *otaBoardId()
+{
+    static char id[40] = "";
+    if (id[0] == '\0')
+        snprintf(id, sizeof(id), "%s%s", board.id, bridge::otaVariantSuffix(BRIDGE_HAS_BLUEDROID, BRIDGE_HAS_NIMBLE));
+    return id;
+}
+
+// BLE stacks in this image, as written in the manifest "Stack" field
+const char *otaImageStack()
+{
+    return (BRIDGE_HAS_BLUEDROID && BRIDGE_HAS_NIMBLE) ? "Bluedroid+NimBLE" : BRIDGE_HAS_NIMBLE ? "NimBLE" : "Bluedroid";
+}
+
 // Returns true if we successfully got the versionAvailable
 // Modifies versionAvailable with the version listed for this board in the release manifest
 bool otaCheckVersion(char *versionAvailable, uint8_t versionAvailableLength)
@@ -136,7 +152,7 @@ bool otaCheckVersion(char *versionAvailable, uint8_t versionAvailableLength)
 
     ota::Release release;
     int httpCode = 0;
-    ota::Result result = ota::fetchManifest(url, board.id, release, httpCode);
+    ota::Result result = ota::fetchManifest(url, otaBoardId(), otaImageStack(), release, httpCode);
 
     if (result == ota::OTA_OK)
     {
@@ -166,14 +182,14 @@ void otaUpdate()
 #ifdef COMPILE_WIFI
     ota::Release release;
     int httpCode = 0;
-    ota::Result result = ota::fetchManifest(OTA_FIRMWARE_JSON_URL, board.id, release, httpCode);
+    ota::Result result = ota::fetchManifest(OTA_FIRMWARE_JSON_URL, otaBoardId(), otaImageStack(), release, httpCode);
     if (result != ota::OTA_OK)
     {
         systemPrintf("OTA Update: %s (HTTP %d)\r\n", ota::resultText(result), httpCode);
         return;
     }
 
-    systemPrintf("Installing firmware %s for %s\r\n", release.version.c_str(), board.id);
+    systemPrintf("Installing firmware %s for %s\r\n", release.version.c_str(), otaBoardId());
     if (release.sha256.length() == 0)
         systemPrintln("Warning: manifest has no SHA-256, image integrity is not checked");
 

@@ -7,11 +7,9 @@
 
 #include <string.h>
 
-// Copy every v1 field; new fields keep their defaults. btType keeps its stored value (SPP stays SPP).
-inline void migrateSettingsV1(const SettingsV1 *old, Settings *now)
+// Copy the fields every layout since v1 has. Template so the same list serves SettingsV1 and SettingsV2.
+template <typename OldSettings> inline void copyV1Fields(const OldSettings *old, Settings *now)
 {
-    *now = Settings(); // Defaults for everything added since v1
-
     now->btConnectRetries = old->btConnectRetries;
     now->btConnectTimeoutMs = old->btConnectTimeoutMs;
     now->btEscapeCharacter = old->btEscapeCharacter;
@@ -58,5 +56,31 @@ inline void migrateSettingsV1(const SettingsV1 *old, Settings *now)
     now->debugSerial = old->debugSerial;
     now->debugBluetooth = old->debugBluetooth;
     now->enableHeapReport = old->enableHeapReport;
+}
+
+// Layout 1 (SparkFun BlueSMiRF-v2 v1.x): copy every v1 field; new fields keep their defaults.
+// btType keeps its stored value (an SPP unit stays SPP).
+inline void migrateSettingsV1(const SettingsV1 *old, Settings *now)
+{
+    *now = Settings(); // Defaults for everything added since v1
+    copyV1Fields(old, now);
+}
+
+// Layout 2 (esp32bt-bridge v2.0 before AT-BleStack): v1 fields + the layout 2 fields; bleStack gets its default.
+inline void migrateSettingsV2(const SettingsV2 *old, Settings *now)
+{
+    *now = Settings();
+    copyV1Fields(old, now);
+
+    now->btPairingMode = old->btPairingMode;
+    now->bleWriteTimeoutMs = old->bleWriteTimeoutMs;
+    now->uartTxPin = old->uartTxPin;
+    now->uartRxPin = old->uartRxPin;
+    now->ctsPin = old->ctsPin;
+    now->rtsPin = old->rtsPin;
+    now->statusLedPin = old->statusLedPin;
+    now->connectLedPin = old->connectLedPin;
+    now->rgbLedPin = old->rgbLedPin;
+    now->pairButtonPin = old->pairButtonPin;
 }
 

@@ -10,7 +10,7 @@
 #ifndef COMPONENTS_CPP_UTILS_BTADDRESS_H_
 #define COMPONENTS_CPP_UTILS_BTADDRESS_H_
 #include "sdkconfig.h"
-#if defined(CONFIG_BT_ENABLED) && defined(CONFIG_BLUEDROID_ENABLED) && defined(CONFIG_BT_CLASSIC_ENABLED)
+#if defined(CONFIG_BT_ENABLED) && defined(CONFIG_BLUEDROID_ENABLED) && defined(CONFIG_BT_CLASSIC_ENABLED) && !(defined(BRIDGE_BLE_STACKS) && (BRIDGE_BLE_STACKS == 2))
 #include <esp_gap_bt_api.h>  // ESP32 BT
 #include <Arduino.h>
 

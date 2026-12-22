@@ -124,6 +124,17 @@ void loadSettings()
         settings = *stored;                                                  // Copy settings into global
         delete stored;
     }
+    else if (storedLength == sizeof(SettingsV2))
+    {
+        SettingsV2 *old = new SettingsV2;
+        systemSettings.getBytes("settingsStruct", old, sizeof(SettingsV2));
+        migrateSettingsV2(old, &settings);
+        delete old;
+        recordSystemSettings();
+
+        // We can't use systemPrints here because we haven't malloc'd the buffers yet
+        SerialBridge.println("Settings migrated from firmware v2.0 (layout 2)");
+    }
     else if (storedLength == sizeof(SettingsV1))
     {
         SettingsV1 *old = new SettingsV1;

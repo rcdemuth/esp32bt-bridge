@@ -11,8 +11,10 @@
        "URL": "https://github.com/<owner>/<repo>/releases/download/v2.0/esp32bt-bridge_bluesmirf-v2_v2.0.bin",
        "SHA256": "<64 hex>", "Size": 1234567}, ...]}
 
-  The first entry whose Board matches (or has no Board) is used. When SHA256 is present, the image is hashed while
-  it is written and only marked bootable if the hash matches.
+  The first entry whose Board matches the update id (or has no Board), and whose Stack matches the BLE stacks of the
+  running image (or has no Stack), is used. NimBLE-only images use the update id "<board>-nimble", so an update
+  never swaps the BLE stack an image was built with. When SHA256 is present, the image is hashed while it is written
+  and only marked bootable if the hash matches.
 
   TLS: certificates are not validated (setInsecure), as with the previous SparkFun updater. The SHA-256 check
   catches corrupted downloads but not a man-in-the-middle that also rewrites the manifest. See docs/TESTING.md.
@@ -92,8 +94,10 @@ inline void prepareHttp(HTTPClient &http)
     http.setUserAgent("esp32bt-bridge");
 }
 
-// Download the manifest and pick the entry for boardId
-inline Result fetchManifest(const char *manifestUrl, const char *boardId, Release &release, int &httpCode)
+// Download the manifest and pick the entry for boardId (update id) and imageStack ("Bluedroid", "NimBLE",
+// "Bluedroid+NimBLE")
+inline Result fetchManifest(const char *manifestUrl, const char *boardId, const char *imageStack, Release &release,
+                            int &httpCode)
 {
     WiFiClientSecure client;
     client.setInsecure();
@@ -122,6 +126,9 @@ inline Result fetchManifest(const char *manifestUrl, const char *boardId, Releas
         const char *board = config["Board"] | "";
         if ((strlen(board) > 0) && (strcmp(board, boardId) != 0))
             continue;
+        const char *stack = config["Stack"] | "";
+        if ((strlen(stack) > 0) && (strcmp(stack, imageStack) != 0))
+            continue; // Built with other BLE stacks: never install it over this image
         const char *url = config["URL"] | "";
         if (strlen(url) == 0)
             continue;

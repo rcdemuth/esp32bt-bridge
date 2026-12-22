@@ -51,6 +51,7 @@ const COMMAND_ENTRY commands[] = {
     {'B', 1, 0, 1024, 65535, 0, TYPE_U16, valInt, "BluetoothTxSize", &tempSettings.btTxSize}, // Stored as 16 bits
     {'B', 1, 0, 0, BLUETOOTH_RADIO_MAX, 0, TYPE_U8, valBtType, "BluetoothType", &tempSettings.btType},
     {'B', 0, 0, 10, 5000, 0, TYPE_U16, valInt, "BleWriteTimeoutMs", &tempSettings.bleWriteTimeoutMs},
+    {'B', 1, 0, 0, 1, 0, TYPE_U8, valBleStack, "BleStack", &tempSettings.bleStack},
     {'B', 0, 0, 0, 3, 0, TYPE_U8, valInt, "BluetoothWriteTaskPriority", &tempSettings.btWriteTaskPriority},
     {'B', 0, 0, 0, 1, 0, TYPE_U8, valInt, "BluetoothWriteTaskCore", &tempSettings.btWriteTaskCore},
 
@@ -446,17 +447,59 @@ bool valSpeedSerial(void *value, uint32_t valMin, uint32_t valMax)
     return ((settingValue >= 300) && (settingValue <= 5000000));
 }
 
-// Validate AT-BluetoothType: SPP and SPP+BLE need Classic Bluetooth (original ESP32 only)
+// Validate AT-BluetoothType: SPP and SPP+BLE need Classic Bluetooth (original ESP32 only) and Bluedroid
 bool valBtType(void *value, uint32_t valMin, uint32_t valMax)
 {
     uint32_t settingValue = *(uint32_t *)value;
     if (settingValue > BLUETOOTH_RADIO_MAX)
         return false;
+    bool wantsSpp = (settingValue == BLUETOOTH_RADIO_SPP) || (settingValue == BLUETOOTH_RADIO_SPP_AND_BLE);
 #if !BRIDGE_HAS_CLASSIC_BT
-    if ((settingValue == BLUETOOTH_RADIO_SPP) || (settingValue == BLUETOOTH_RADIO_SPP_AND_BLE))
+    if (wantsSpp)
     {
-        systemPrintf("The %s has no Classic Bluetooth (SPP). Use 1 (BLE) or 2 (off).\r\n",
-                     bridge::chipName(board.chip));
+        if (bridge::chipHasClassicBluetooth(board.chip))
+            systemPrintln("This NimBLE firmware image has no Classic Bluetooth (SPP). Use 1 (BLE) or 2 (off), or "
+                          "install the standard image for SPP.");
+        else
+            systemPrintf("The %s has no Classic Bluetooth (SPP). Use 1 (BLE) or 2 (off).\r\n",
+                         bridge::chipName(board.chip));
+        return false;
+    }
+#endif
+#if BRIDGE_HAS_BLUEDROID && BRIDGE_HAS_NIMBLE
+    if (wantsSpp && (tempSettings.bleStack == BLE_STACK_NIMBLE))
+    {
+        systemPrintln("SPP needs the Bluedroid stack. Set AT-BleStack=0 first, then AT-BluetoothType.");
+        return false;
+    }
+#endif
+    return true;
+}
+
+// Validate AT-BleStack (0 Bluedroid, 1 NimBLE). NimBLE runs only in BLE-only mode and only in images built with it.
+bool valBleStack(void *value, uint32_t valMin, uint32_t valMax)
+{
+    uint32_t settingValue = *(uint32_t *)value;
+    if (settingValue > BLE_STACK_NIMBLE)
+        return false;
+#if !BRIDGE_HAS_NIMBLE
+    if (settingValue == BLE_STACK_NIMBLE)
+    {
+        systemPrintf("This firmware image has no NimBLE. Install the %s-nimble image for NimBLE.\r\n", board.id);
+        return false;
+    }
+#endif
+#if !BRIDGE_HAS_BLUEDROID
+    if (settingValue == BLE_STACK_BLUEDROID)
+    {
+        systemPrintln("This is a NimBLE-only firmware image. Install the standard image for Bluedroid.");
+        return false;
+    }
+#endif
+#if BRIDGE_HAS_BLUEDROID && BRIDGE_HAS_NIMBLE
+    if ((settingValue == BLE_STACK_NIMBLE) && (tempSettings.btType != BLUETOOTH_RADIO_BLE))
+    {
+        systemPrintln("NimBLE runs only in BLE-only mode. Set AT-BluetoothType=1 first, then AT-BleStack=1.");
         return false;
     }
 #endif

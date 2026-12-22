@@ -150,8 +150,11 @@ def certifi_roots():
 
 
 def cmd_build(names, notes=None):
+    """Write the PEM with these roots: already pinned ones keep their current certificate (so a root Mozilla drops
+    later does not break the update), new ones come from certifi."""
+    pinned = dict(parse_pem_file(PEM_PATH)) if os.path.exists(PEM_PATH) else {}
     available = certifi_roots()
-    missing = [n for n in names if n not in available]
+    missing = [n for n in names if n not in pinned and n not in available]
     if missing:
         sys.exit("not in the Mozilla store (certifi): " + ", ".join(missing))
     import certifi
@@ -166,7 +169,7 @@ def cmd_build(names, notes=None):
     ]
     for name in names:
         out.append(f"# {name}")
-        out.append(available[name].strip())
+        out.append((pinned.get(name) or available[name]).strip())
         out.append("")
     with open(PEM_PATH, "w") as handle:
         handle.write("\n".join(out))

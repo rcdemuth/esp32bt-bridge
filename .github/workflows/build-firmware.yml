@@ -38,7 +38,7 @@ jobs:
       fail-fast: false
       matrix:
         target: [bluesmirf-v2, esp32-devkit, esp32s3-devkit, esp32c3-devkit, esp32c6-devkit,
-                 esp32-devkit-nimble, esp32s3-devkit-nimble, esp32c3-devkit-nimble, esp32c6-devkit-nimble, tools]
+                 esp32-devkit-nimble, esp32s3-devkit-nimble, esp32c3-devkit-nimble, tools]
     steps:
       - uses: actions/checkout@v7
 

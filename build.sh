@@ -53,13 +53,14 @@ CACHE_ROOT="$REPO_ROOT/.build-cache"
 SKETCH="Firmware/BlueSMiRF-v2"
 
 BOARD_TARGETS=(bluesmirf-v2 esp32-devkit esp32s3-devkit esp32c3-devkit esp32c6-devkit
-               esp32-devkit-nimble esp32s3-devkit-nimble esp32c3-devkit-nimble esp32c6-devkit-nimble)
+               esp32-devkit-nimble esp32s3-devkit-nimble esp32c3-devkit-nimble)
 
 # NimBLE-Arduino configuration (passed to C and C++ files): peripheral only, one connection (the bridge serves one
 # BLE client, like the Bluedroid build), more mbufs so several MTU-sized notifications can be in flight, preferred
-# ATT MTU 517 (what Bluedroid answers with; NimBLEStream also sizes its notification buffer from it).
+# ATT MTU 515: payloads of at most 512 bytes (the attribute size limit, NimBLE rejects longer writes; Bluedroid's
+# library caps its packets at 512 too). NimBLEStream also sizes its notification buffer from this define.
 # Configured through NimBLE-Arduino's documented CONFIG_BT_NIMBLE_* defines; the library itself is not edited.
-NIMBLE_FLAGS="-DCONFIG_BT_NIMBLE_ROLE_CENTRAL_DISABLED -DCONFIG_BT_NIMBLE_ROLE_OBSERVER_DISABLED -DCONFIG_BT_NIMBLE_MAX_CONNECTIONS=1 -DCONFIG_BT_NIMBLE_MSYS1_BLOCK_COUNT=24 -DCONFIG_BT_NIMBLE_ATT_PREFERRED_MTU=517"
+NIMBLE_FLAGS="-DCONFIG_BT_NIMBLE_ROLE_CENTRAL_DISABLED -DCONFIG_BT_NIMBLE_ROLE_OBSERVER_DISABLED -DCONFIG_BT_NIMBLE_MAX_CONNECTIONS=1 -DCONFIG_BT_NIMBLE_MSYS1_BLOCK_COUNT=24 -DCONFIG_BT_NIMBLE_ATT_PREFERRED_MTU=515"
 TOOL_TARGETS=(HardwareTest Buttons SerialToSerialBT)
 
 log() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
@@ -74,6 +75,10 @@ board_config() {
     # Same board, NimBLE-only image (BLE only, no Classic SPP). Separate image so it fits 4 MB boards.
     board_config "${1%-nimble}" || return 1
     [[ "$1" == bluesmirf-v2-nimble ]] && return 1 # The bluesmirf-v2 image already contains NimBLE
+    # ESP32-C6: NimBLE-Arduino on core 3.0.7 takes its mutexes from a fixed pool of 4 (na_npl_freertos_mempool_init),
+    # the NimBLE host uses 3-4, and the NUS needs one per NimBLEStreamServer buffer: the streams cannot start.
+    # docs/BLUETOOTH.md "ESP32-C6".
+    [[ "$1" == esp32c6-devkit-nimble ]] && return 1
     BLE_STACKS=2
     return 0
   fi

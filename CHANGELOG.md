@@ -18,7 +18,7 @@ Details: [docs/BLUETOOTH.md](docs/BLUETOOTH.md), [docs/BOARDS.md](docs/BOARDS.md
 - **Optional NimBLE for BLE-only mode** through **NimBLE-Arduino 2.6.1's own `NimBLEStreamServer`** (no wrapper
   library): the standard Nordic UART Service built with NimBLE-Arduino calls, a receive-only stream on RX and a
   send-only stream on TX. `AT-BleStack=1` on the `bluesmirf-v2` image (both stacks, chosen at boot), separate
-  `-nimble` images for the 4 MB boards. Same service UUIDs, name and AT commands; backpressure on NimBLE.
+  `-nimble` images for the ESP32, S3 and C3 dev kits (not the C6). Same service UUIDs, name and AT commands; backpressure on NimBLE.
 - **SPP + BLE at the same time** (`AT-BluetoothType=3`), default on ESP32 boards. Units upgraded from v1.x keep their
   stored type.
 - `AT-BluetoothPairingMode=1`: numeric-comparison pairing confirmed with the PAIR button (MITM-protected link).
@@ -42,7 +42,7 @@ Details: [docs/BLUETOOTH.md](docs/BLUETOOTH.md), [docs/BOARDS.md](docs/BOARDS.md
   checked before the new image is marked bootable. Replaces ESP32-OTA-Pull, which cannot follow GitHub's redirects.
 - **Pinned GitHub root CAs** (`certs/github-roots.pem`: USERTrust ECC, ISRG Root X1 in use; Sectigo E46/R46,
   USERTrust RSA, ISRG Root X2 as backups). A failed certificate check installs nothing and says so; other TLS
-  errors (timeout, memory) get their own message.
+  errors (connection closed during the handshake, out of memory) get their own message.
 - Weekly **certificate check workflow**: follows the real redirect chains, compares roots with the pinned set, and
   updates main through a pull request plus an issue when GitHub changes certificate authority; a failed run opens or
   comments on an issue. Never publishes.
@@ -66,7 +66,8 @@ Details: [docs/BLUETOOTH.md](docs/BLUETOOTH.md), [docs/BOARDS.md](docs/BOARDS.md
 - `esp_read_mac()` needed `esp_mac.h` on core 3.x; Bluetooth MAC read with `ESP_MAC_BT` on every chip.
 
 ### Build and CI
-- 9 firmware images: `bluesmirf-v2` (Bluedroid + NimBLE) and Bluedroid and `-nimble` images for each dev kit.
+- 8 firmware images: `bluesmirf-v2` (Bluedroid + NimBLE), a Bluedroid image for each dev kit, and `-nimble` images
+  for the ESP32, S3 and C3 dev kits (NimBLE's streams cannot start on the C6 with core 3.0.7).
 - The release workflow refreshes a draft release (it stays a draft) but never replaces the assets of a published one.
 - `build.sh` verifies each image's partition table (arduino-cli can wipe the build folder when options change, and
   the core then silently used its default table).

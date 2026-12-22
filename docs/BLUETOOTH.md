@@ -80,7 +80,7 @@ Wiring details (all through public API, the library is not modified):
 | A 10-packet send queue; when it is full, `flush()` logs "BLE queue full, dropping packet" and the packet is lost. `write()` still reports every byte as written. | Bursts larger than 10 packets that arrive faster than the queue drains are lost (10 x 180 B = 1.8 KB at iOS's usual MTU 185). There is no backpressure to the UART/RTS on BLE. |
 | `write()` sends nothing until the peer MTU is 55 or more (it checks MTU - 5 >= 50). | A central that never asks for a larger MTU receives nothing. iOS (185) and SW Maps/nRF Connect on Android (247 or more) negotiate larger MTUs. The firmware counts such bytes as "not accepted" in `ATI`. |
 | After each notification the send task waits 20 ms. | At most one packet per 20 ms: 9,000 B/s at MTU 185, about 12,100 B/s at MTU 247, 25,600 B/s at MTU 517. |
-| The packet size is cached and reset only in the library's disconnect handler, and the Arduino BLE server removes the client after that handler runs. A write running while a client leaves can cache the old client's size again; the next client then gets packets sized for the old MTU, which the Arduino BLE library truncates. | Needs a phone to disconnect in the middle of a write. The adapter writes one packet at a time and stops as soon as the library's disconnect callback has run, which narrows that window to part of one packet; it cannot reset the private cache. If a session ever delivers garbled data, disconnecting (`ATH`) resets it. Worth reporting upstream. |
+| The packet size is cached and reset only in the library's disconnect handler, and the Arduino BLE server removes the client after that handler runs. A write running while a client leaves can cache the old client's size again; the next client then gets packets sized for the old MTU, which the Arduino BLE library truncates. | Needs a phone to disconnect in the middle of a write. The adapter writes one packet at a time and stops as soon as the library's disconnect callback has run, which narrows the window for the bridge's writes; the library's own send task can still hit it, and the adapter cannot reset the private cache. If a session ever delivers garbled data, disconnecting (`ATH`) resets it. Worth reporting upstream. |
 | The TX characteristic also has the "write without response" property. | RTK Everywhere removes it with a `sed` on the installed library ("remove the BLE multiple write characteristics"); this repo does not edit libraries. Apps that write corrections to the RX characteristic (the NUS rule) are not affected. |
 
 GNSS NMEA output is a few hundred bytes per epoch: roughly 250 B/s at 1 Hz for GGA+RMC+GSA+VTG, 1.2 KB/s at 1 Hz with
@@ -125,9 +125,12 @@ Checked in the 2.6.1 source before relying on it:
   after 5 ms. Data the stack refuses for another reason stays queued until the next write.
 * `pushRx()` calls the overflow callback when a write from the phone does not fit. The ring buffer lock is a FreeRTOS
   recursive mutex, so the callback can read `available()`.
-* `NimBLEStreamServer::flush()` is not used: it sends from the calling task while the library's drain event may send
-  from the NimBLE host task, which could send the same bytes twice. The glue's `flush()` (used before `ATH` and when
-  Bluetooth stops) waits until the TX buffer is empty instead, up to `AT-BluetoothTimeout`.
+* `NimBLEStreamServer::flush()` is not called from the bridge tasks: it sends from the calling task while the
+  library's drain event may send from the NimBLE host task, which could send the same bytes twice. The glue's
+  `flush()` (used before `ATH`) waits until the TX buffer is empty instead, up to `AT-BluetoothTimeout`. The library's
+  `flush()` is called once, in the disconnect callback (NimBLE host task, when the stream can no longer send), to
+  discard data queued for a client that left so the next one does not start with stale GNSS data.
+* While the stream is full, the bridge retries every 5 ms, the library's own retry interval.
 
 **Buffer sizes and RX overflow policy:**
 * **TX 2,048 bytes** (bridge UART -> phone): four of the bridge's 512-byte frames, about eight full notifications at
@@ -149,7 +152,8 @@ Checked in the 2.6.1 source before relying on it:
 | Device name | Broadcast name (`...-BLE`), in the scan response | Same |
 | Advertising | NUS UUID and connection interval range 0x12-0x40; restarts after a disconnect | Same |
 | Pairing | None (`AT-BluetoothPairingMode` applies to SPP) | None: NimBLE defaults, no bonding, no MITM, no I/O (Just Works if a phone asks) |
-| MTU offered | 517 (ESP-IDF 5.1 Bluedroid `GATT_MAX_MTU_SIZE`) | 517 (`CONFIG_BT_NIMBLE_ATT_PREFERRED_MTU` in `build.sh`) |
+| MTU offered | 517 (ESP-IDF 5.1 Bluedroid default local MTU, `GATT_MAX_MTU_SIZE` in `gatt_main.c` at the IDF commit core 3.0.7 is built from) | 515 (`CONFIG_BT_NIMBLE_ATT_PREFERRED_MTU` in `build.sh`) |
+| Largest packet | 512 bytes (the library caps packets at `ESP_GATT_MAX_ATTR_LEN`) | 512 bytes both ways (MTU 515 - 3). NimBLE rejects writes longer than 512 bytes, the attribute size limit, so a phone at MTU 517 writing 514 bytes without response would lose them silently; offering 515 keeps every write within the limit |
 | Data below MTU 55 | None | Yes, MTU - 3 per notification |
 | Connection state, CONNECT LED | Library connect callback | `NimBLEServerCallbacks::onConnect` / `onDisconnect` |
 | `ATH` | Arduino `BLEServer::disconnect()` | `NimBLEServer::disconnect()` |
@@ -175,9 +179,17 @@ firmware does not use Mesh, so those objects are never linked. So:
 
 * **`bluesmirf-v2` image: both stacks, chosen at boot.** `AT-BleStack` (0 = Bluedroid, default; 1 = NimBLE) applies
   when `AT-BluetoothType=1` (BLE only), after `ATW` + `ATZ`. The 3.75 MB app slots have room (see sizes below).
-* **4 MB boards: separate `-nimble` images** (`esp32-devkit-nimble`, `esp32s3-devkit-nimble`, `esp32c3-devkit-nimble`,
-  `esp32c6-devkit-nimble`). They contain only NimBLE, so they are BLE only (no SPP even on the original ESP32).
-  A dual-stack image would not fit next to two OTA slots there.
+* **4 MB boards: separate `-nimble` images** (`esp32-devkit-nimble`, `esp32s3-devkit-nimble`, `esp32c3-devkit-nimble`).
+  They contain only NimBLE, so they are BLE only (no SPP even on the original ESP32). A dual-stack image would not
+  fit next to two OTA slots there.
+* **ESP32-C6: no NimBLE image.** On the C6, core 3.0.7's Bluetooth library supplies NimBLE's operating-system layer
+  (`CONFIG_BT_LE_CONTROLLER_NPL_OS_PORTING_SUPPORT`), and NimBLE-Arduino 2.6.1 sizes its mutex pool at 4
+  (`na_npl_freertos_mempool_init()` in `npl_os_freertos.c`). The NimBLE host takes 3 or 4 of them (`ble_hs_mutex`,
+  `ble_hs_hci_mutex`, `preempt_done_mutex`, `adv_list_lock`) and every `NimBLEStreamServer` buffer needs one more, so
+  the two NUS streams cannot start (the library's own single two-way stream needs two as well). Changing that count
+  means editing the library, which this repository does not do. The C6 runs BLE on Bluedroid; `AT-BleStack=1` is
+  refused there with a pointer to this section. The ESP32, S3 and C3 use plain FreeRTOS mutexes and are not
+  affected. Found by reading the source and the linked C6 image; not seen on hardware.
 
 Mode rules (refuse, with a message):
 * `AT-BleStack=1` while `AT-BluetoothType` is not 1: refused, "NimBLE runs only in BLE-only mode. Set
@@ -191,33 +203,34 @@ Firmware updates keep the stack: NimBLE-only images update from the manifest ent
 `<board>`, and each manifest entry also names its stacks (`Stack`: `Bluedroid`, `NimBLE`, `Bluedroid+NimBLE`), which
 the updater checks. The release tooling refuses to write a `-nimble` entry for an image with Bluedroid or the reverse.
 
-#### Should NimBLE be the default on S3/C3/C6?
+#### Should NimBLE be the default on S3/C3?
 
 Those chips are BLE only, so NimBLE loses nothing there. The `-nimble` images are smaller (table below) and leave more
-RAM. It is not the default: Robert decides after the hardware test (TESTING.md step 4N).
+RAM. It is not the default: Robert decides after the hardware test (TESTING.md step 4N). The C6 has no NimBLE image
+(above).
 
 ### Sizes (core 3.0.7, DebugLevel none)
 
-App image and static RAM (`.data` + `.bss`, as reported by the build). Heap used at runtime by each stack can only be
-measured on hardware (`ATI` prints free heap; TESTING.md).
+App image (the `.bin` used for updates, in bytes, and share of the app slot) and static RAM (`.data` + `.bss`, as
+reported by the build), from `build/<image>/size.txt` of the build for this change. Heap used at runtime by each
+stack can only be measured on hardware (`ATI` prints free heap; TESTING.md).
 
 | Board | Image | BLE stacks | App image (of app slot) | Static RAM (bytes) |
 |---|---|---|---|---|
-| BlueSMiRF v2 | `bluesmirf-v2` | Bluedroid + NimBLE | 2.07 MB (52%) | 71,968 |
-| ESP32 DevKit | `esp32-devkit` | Bluedroid | 1.91 MB (94%) | 66,380 |
-| ESP32 DevKit | `esp32-devkit-nimble` | NimBLE | 1.40 MB (68%) | 60,716 |
-| ESP32-S3-DevKitC-1 | `esp32s3-devkit` | Bluedroid | 1.68 MB (82%) | 68,460 |
-| ESP32-S3-DevKitC-1 | `esp32s3-devkit-nimble` | NimBLE | 1.31 MB (64%) | 52,784 |
-| ESP32-C3-DevKitM-1 | `esp32c3-devkit` | Bluedroid | 1.80 MB (88%) | 61,556 |
-| ESP32-C3-DevKitM-1 | `esp32c3-devkit-nimble` | NimBLE | 1.36 MB (67%) | 45,708 |
-| ESP32-C6-DevKitC-1 | `esp32c6-devkit` | Bluedroid | 1.89 MB (93%) | 65,612 |
-| ESP32-C6-DevKitC-1 | `esp32c6-devkit-nimble` | NimBLE | 1.45 MB (71%) | 49,428 |
+| BlueSMiRF v2 | `bluesmirf-v2` | Bluedroid + NimBLE | 2,041,408 (52%) | 73,044 |
+| ESP32 DevKit | `esp32-devkit` | Bluedroid | 1,921,696 (95%) | 66,388 |
+| ESP32 DevKit | `esp32-devkit-nimble` | NimBLE | 1,372,656 (68%) | 61,784 |
+| ESP32-S3-DevKitC-1 | `esp32s3-devkit` | Bluedroid | 1,677,728 (83%) | 68,468 |
+| ESP32-S3-DevKitC-1 | `esp32s3-devkit-nimble` | NimBLE | 1,275,712 (63%) | 53,752 |
+| ESP32-C3-DevKitM-1 | `esp32c3-devkit` | Bluedroid | 1,850,832 (91%) | 61,564 |
+| ESP32-C3-DevKitM-1 | `esp32c3-devkit-nimble` | NimBLE | 1,375,312 (68%) | 46,844 |
+| ESP32-C6-DevKitC-1 | `esp32c6-devkit` | Bluedroid | 1,942,576 (96%) | 65,620 |
 
-For the BlueSMiRF, single-stack builds of the same code (measurement only, not published) are 1.93 MB / 66,444 bytes
-(Bluedroid only) and 1.42 MB / 60,796 bytes (NimBLE only): carrying NimBLE as a runtime option costs about 139 KB of
-flash and 5.5 KB of static RAM in the 8 MB image. On the 4 MB boards NimBLE images are 0.37 to 0.51 MB smaller and use
-5.7 to 16.2 KB less static RAM; NimBLE-Arduino's library description also claims about 100 KB less RAM than
-Bluedroid, which the hardware test should confirm (`ATI` free heap).
+For the BlueSMiRF, single-stack builds of the same code (measurement only, not published) are 1,937,232 bytes /
+66,452 bytes static RAM (Bluedroid only) and 1,391,168 / 61,864 (NimBLE only): carrying NimBLE as a runtime option
+costs 104,176 bytes of flash and 6,592 bytes of static RAM in the 8 MB image. On the 4 MB boards the NimBLE images are
+402,016 (S3) to 549,040 (ESP32) bytes smaller and use 4,604 (ESP32) to 14,720 (C3) bytes less static RAM. On top of
+that, each NimBLE connection allocates the two stream buffers (6 KB) from the heap.
 
 ### Radio modes
 
@@ -342,7 +355,11 @@ approve pull requests" (Settings > Actions > General); while it is off, the test
   F9P firmware, SparkFun_RTK_Firmware v4.4); only after asking Robert.
 * BLE has no pairing/encryption option.
 * NimBLE option: `NimBLEStreamServer` is new (NimBLE-Arduino 2.4.0, March 2026) and not yet tested on hardware with
-  GNSS apps. When NimBLE runs out of buffers it retries every 5 ms (fixed in the library).
+  GNSS apps. When NimBLE runs out of buffers it retries every 5 ms (fixed in the library). Not available on the
+  ESP32-C6 (see above).
+* `BTSerialInterface::end()` exists for the interface, but the firmware never stops Bluetooth at runtime (settings
+  changes reboot). SparkFun's unused `bluetoothStop()` was removed: it deleted the bridge tasks while they could hold
+  library locks.
 * Debug builds (`DEBUG_LEVEL=error` or higher) let library `log_e` messages reach UART0, which is the bridged UART.
   Release builds use `none`.
 * Core 3.3+/4.x: later.

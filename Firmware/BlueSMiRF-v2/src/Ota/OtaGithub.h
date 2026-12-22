@@ -57,8 +57,8 @@ enum Result
     OTA_SIZE_MISMATCH,
     OTA_HASH_MISMATCH,
     OTA_BAD_MANIFEST,
-    OTA_TLS_FAILED, // Certificate does not chain to a pinned root
-    OTA_TLS_ERROR,  // Other TLS failure (handshake timeout, connection closed, out of memory)
+    OTA_TLS_FAILED, // Certificate not accepted: does not chain to a pinned root, or wrong host name
+    OTA_TLS_ERROR,  // Other mbedTLS failure (connection closed during the handshake, out of memory, TLS alert)
 };
 
 inline const char *resultText(Result result)
@@ -84,8 +84,9 @@ inline const char *resultText(Result result)
     case OTA_BAD_MANIFEST:
         return "Manifest entry has a malformed SHA256 value";
     case OTA_TLS_FAILED:
-        return "TLS certificate check failed: the server does not chain to a pinned GitHub root CA. Nothing was "
-               "installed. Update over USB (docs/TESTING.md) or wait for a release with new certificates";
+        return "TLS certificate check failed: the server's certificate does not chain to a pinned GitHub root CA "
+               "(or does not match the host name). Nothing was installed. Update over USB (docs/TESTING.md) or wait "
+               "for a release with new certificates";
     case OTA_TLS_ERROR:
         return "TLS connection failed (network or memory error, not a certificate problem). Nothing was installed. "
                "Try again";
@@ -114,10 +115,10 @@ inline void prepareHttp(HTTPClient &http)
     http.setUserAgent("esp32bt-bridge");
 }
 
-// Result for a request that did not return 200: OTA_TLS_FAILED if the server's certificate did not chain to a pinned
-// root (mbedTLS MBEDTLS_ERR_X509_CERT_VERIFY_FAILED, -0x2700), OTA_TLS_ERROR for any other mbedTLS error (-0x1000 and
-// below), else OTA_HTTP_FAILED. lastError() holds the socket number after a good connect and -1 for a plain
-// socket/DNS failure.
+// Result for a request that did not return 200: OTA_TLS_FAILED if the server's certificate was not accepted (mbedTLS
+// MBEDTLS_ERR_X509_CERT_VERIFY_FAILED, -0x2700), OTA_TLS_ERROR for any other mbedTLS error (-0x1000 and below), else
+// OTA_HTTP_FAILED. lastError() holds the socket number after a good connect and -1 for a plain socket/DNS failure or
+// a handshake timeout (core 3.0.7 ssl_client.cpp), which therefore report as HTTP failures.
 inline Result failureFor(WiFiClientSecure &client)
 {
     char text[96];

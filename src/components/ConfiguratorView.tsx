@@ -262,7 +262,7 @@ export const ConfiguratorView: React.FC<ConfiguratorViewProps> = ({ onApplied })
                 </select>
                 <span className="text-[10px] text-slate-500">
                   AT-BleStack, applied after ATW + ATZ. NimBLE only with Radio Protocol 1 (BLE); SPP needs Bluedroid.
-                  4 MB boards use separate -nimble firmware images instead.
+                  The ESP32, S3 and C3 dev kits use separate -nimble firmware images instead (none for the C6).
                 </span>
               </div>
             )}

@@ -484,6 +484,11 @@ bool valBleStack(void *value, uint32_t valMin, uint32_t valMax)
 #if !BRIDGE_HAS_NIMBLE
     if (settingValue == BLE_STACK_NIMBLE)
     {
+#if CONFIG_IDF_TARGET_ESP32C6
+        // NimBLEStreamServer cannot start on the C6 with core 3.0.7 (fixed NimBLE mutex pool), so no C6 NimBLE image
+        systemPrintln("NimBLE is not available on the ESP32-C6 (docs/BLUETOOTH.md). BLE runs on Bluedroid.");
+        return false;
+#endif
         // The release bluesmirf-v2 image has both stacks; there is no bluesmirf-v2-nimble image
         if (strcmp(board.id, "bluesmirf-v2") == 0)
             systemPrintln("This firmware image has no NimBLE (built without it). Install the bluesmirf-v2 image from "

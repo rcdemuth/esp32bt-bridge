@@ -95,6 +95,7 @@ jobs:
           if ! pr_url=$(gh pr create --base main --head "$branch" --title "Update pinned GitHub root CAs" \
                           --body-file "$RUNNER_TEMP/cert-summary.md" 2> "$RUNNER_TEMP/pr-error.txt"); then
             cat "$RUNNER_TEMP/pr-error.txt"
+            touch "$RUNNER_TEMP/failure-reported"
             gh issue comment "$ISSUE" --body "The pull request could not be opened: $(cat "$RUNNER_TEMP/pr-error.txt")
 
           The tested update is on branch \`$branch\`. Open a pull request from it and merge it:
@@ -112,6 +113,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ISSUE: ${{ steps.issue.outputs.url }}
         run: |
+          [[ -f "$RUNNER_TEMP/failure-reported" ]] && exit 0 # The pull request step already explained it
           run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
           body="The weekly GitHub certificate check failed: $run_url"
           if [[ -n "$ISSUE" ]]; then

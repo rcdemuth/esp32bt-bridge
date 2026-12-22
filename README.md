@@ -33,7 +33,7 @@ One command, on Linux/macOS/WSL or in a GitHub Codespace (the devcontainer insta
 ```
 ./build.sh                    # SparkFun BlueSMiRF v2 -> build/bluesmirf-v2/
 ./build.sh esp32c3-devkit     # one image: bluesmirf-v2, esp32-devkit, esp32s3-devkit, esp32c3-devkit, esp32c6-devkit,
-                              #            or a NimBLE image: esp32-devkit-nimble ... esp32c6-devkit-nimble
+                              #            or a NimBLE image: esp32-devkit-nimble, esp32s3-devkit-nimble, esp32c3-devkit-nimble
 ./build.sh all                # every board + test sketches + host tests
 ./build.sh test               # host tests only
 ```

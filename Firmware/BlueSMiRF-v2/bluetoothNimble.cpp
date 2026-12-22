@@ -10,9 +10,10 @@
 
 extern void systemPrintf(const char *format, ...);
 
-// build.sh sets the preferred ATT MTU to 517, the value Bluedroid answers with (IDF 5.1 GATT_MAX_MTU_SIZE), so both
-// stacks offer the same MTU. NimBLEStream sizes its notification buffer from the same define.
-static_assert(CONFIG_BT_NIMBLE_ATT_PREFERRED_MTU == 517, "build.sh NIMBLE_FLAGS sets the preferred MTU to 517");
+// build.sh sets the preferred ATT MTU to 515: payloads (MTU - 3) of at most 512 bytes, the attribute value limit.
+// NimBLE rejects longer writes to RX (silently for write without response), and ESP32_BleSerial on Bluedroid caps
+// its packets at 512 bytes too. NimBLEStream sizes its notification buffer from the same define.
+static_assert(CONFIG_BT_NIMBLE_ATT_PREFERRED_MTU == 515, "build.sh NIMBLE_FLAGS sets the preferred MTU to 515");
 
 namespace
 {
@@ -52,6 +53,10 @@ class LinkCallbacks : public NimBLEServerCallbacks
     }
     void onDisconnect(NimBLEServer *, NimBLEConnInfo &, int) override
     {
+        // Drop data queued for the client that left, so the next one does not start with stale GNSS data. NimBLE has
+        // already ended the subscription (TERM) here, so the stream is not ready and its flush() discards the buffer;
+        // this runs in the NimBLE host task, the same task as the stream's own sending.
+        txStream.flush();
         if (linkCallback != nullptr)
             linkCallback(false);
     }
@@ -107,17 +112,20 @@ bool BTNimbleSerial::begin(const char *deviceName, bool isMaster, bool disableBL
     return true;
 }
 
+// Not called by the firmware (Bluetooth is never stopped at runtime; settings changes reboot). Kept for the interface.
 void BTNimbleSerial::end()
 {
     if (server == nullptr)
         return;
+    running = false;
     NimBLEDevice::getAdvertising()->stop();
+    for (uint16_t handle : server->getPeerDevices())
+        server->disconnect(handle);
     // Streams first: they hand the characteristics' callbacks back and release their buffers and NimBLE events
     rxStream.end();
     txStream.end();
-    NimBLEDevice::deinit(true); // Drops the client, deletes the server and services
+    NimBLEDevice::deinit(true); // Deletes the server and services
     server = nullptr;
-    running = false;
 }
 
 // The GAP name and the advertised name; advertising restarts so scanners see it
@@ -184,9 +192,9 @@ size_t BTNimbleSerial::write(uint8_t value)
     return txStream.write(&value, 1);
 }
 
-// Wait (up to AT-BluetoothTimeout) until the stream has handed its buffer to NimBLE. Not NimBLEStreamServer::flush():
-// that one sends from the calling task while the library's own drain event may send the same bytes from the NimBLE
-// host task.
+// Wait (up to AT-BluetoothTimeout) until the stream has handed its buffer to NimBLE (ATH). Not
+// NimBLEStreamServer::flush() from a bridge task: that one sends from the calling task while the library's own drain
+// event may send the same bytes from the NimBLE host task.
 void BTNimbleSerial::flush()
 {
     unsigned long start = millis();

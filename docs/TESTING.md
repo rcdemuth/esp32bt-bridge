@@ -6,7 +6,7 @@ Every push and pull request runs [`.github/workflows/build-firmware.yml`](../.gi
 
 | Job | What it proves |
 |---|---|
-| Firmware (9 images) | `bluesmirf-v2` (Bluedroid + NimBLE), `esp32-devkit`, `esp32s3-devkit`, `esp32c3-devkit`, `esp32c6-devkit` and their `-nimble` images compile on core 3.0.7, carry the right partition table (checked by `build.sh`) and fit their app partition; binaries are uploaded as artifacts |
+| Firmware (8 images) | `bluesmirf-v2` (Bluedroid + NimBLE), `esp32-devkit`, `esp32s3-devkit`, `esp32c3-devkit`, `esp32c6-devkit` and the `-nimble` images of the ESP32, S3 and C3 dev kits compile on core 3.0.7, carry the right partition table (checked by `build.sh`) and fit their app partition; binaries are uploaded as artifacts |
 | Firmware (tools) | The BlueSMiRF HardwareTest, Buttons and SerialToSerialBT sketches compile |
 | Host tests | `tests/host/test_core.cpp`: every board pin is valid for its chip and not reused; BlueSMiRF pins unchanged; version comparison (2.10 > 2.9); settings layouts 1 (280 bytes) and 2 (292) are frozen and the current layout has its own size; migration keeps every value (partial-frame timeout rules included); BLE stack selection and update ids. `tests/host/test_manifest.py`: the release manifest has the right URLs, SHA-256, sizes and stacks, refuses a NimBLE id with a Bluedroid image and the reverse, and never points at SparkFun. `tests/host/test_certs.py`: the pinned roots equal the Mozilla store's copies and the firmware header matches `github-roots.pem`. |
 | Companion web app | `npm run build` succeeds |
@@ -87,7 +87,7 @@ the scripted tests. Write down the firmware version you test (`ATV`).
 ### 4N. BLE on NimBLE (NimBLE-Arduino 2.6.1 NimBLEStreamServer)
 
 NimBLEStreamServer is new (March 2026) and this is its first test with GNSS apps. Use the `bluesmirf-v2` image (both
-stacks) or a `<board>-nimble` image.
+stacks) or an `esp32-devkit-nimble`, `esp32s3-devkit-nimble` or `esp32c3-devkit-nimble` image (no C6 NimBLE image).
 
 * [ ] `AT-BleStack=1` while `AT-BluetoothType=3`: refused with "NimBLE runs only in BLE-only mode...".
       `AT-BluetoothType=1`, `AT-BleStack=1`, `ATW`, `ATZ`. `ATI` shows `BLE (NimBLE, NimBLE-Arduino 2.6.1 NimBLEStreamServer)`.

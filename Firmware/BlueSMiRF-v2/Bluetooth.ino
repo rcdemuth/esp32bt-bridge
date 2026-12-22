@@ -806,49 +806,6 @@ void bluetoothForgetPairings()
     systemPrintln("No Classic Bluetooth bonds (BLE uses no bonding)");
 }
 
-// This function stops BT so that it can be restarted later
-// It also releases as much system resources as possible so that WiFi/caster is more stable
-void bluetoothStop()
-{
-#ifdef COMPILE_BT
-    if (bluetoothState == BT_NOTCONNECTED || bluetoothState == BT_CONNECTED)
-    {
-        // Stop tasks first so nothing writes to a stopped transport
-        if (btReadTaskHandle != nullptr)
-        {
-            vTaskDelete(btReadTaskHandle);
-            btReadTaskHandle = nullptr;
-        }
-        if (btWriteTaskHandle != nullptr)
-        {
-            vTaskDelete(btWriteTaskHandle);
-            btWriteTaskHandle = nullptr;
-        }
-
-        if (bluetoothSerialBle != nullptr)
-        {
-            bluetoothSerialBle->flush();
-            bluetoothSerialBle->end(); // Drops the client, stops advertising
-        }
-#if BRIDGE_HAS_CLASSIC_BT
-        if (bluetoothSerialSpp != nullptr)
-        {
-            bluetoothSerialSpp->register_callback(nullptr);
-            bluetoothSerialSpp->flush();      // Complete any transfers
-            bluetoothSerialSpp->disconnect(); // Drop any clients
-            bluetoothSerialSpp->end();        // Releases significant RAM
-        }
-#endif
-
-        if (settings.debugBluetooth)
-            systemPrintln("Bluetooth turned off");
-
-        bluetoothState = BT_OFF;
-        reportHeapNow();
-    }
-#endif // COMPILE_BT
-}
-
 // Return the Bluetooth state
 byte bluetoothGetState()
 {
@@ -952,7 +909,8 @@ int bluetoothBleWrite(const uint8_t *buffer, int length)
     {
         size_t accepted = bluetoothSerialBle->write(&buffer[sent], length - sent);
         if (accepted == 0)
-            vTaskDelay(1); // Stream buffer full: retry the rest while the client is subscribed
+            vTaskDelay(pdMS_TO_TICKS(5)); // Stream buffer full: retry the rest while the client is subscribed, at
+                                          // the library's own retry interval (each write() queues a drain event)
         sent += accepted;
     }
     return sent;

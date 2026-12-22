@@ -193,9 +193,13 @@ def main():
             changes.append(f"`{host}` root changed: {recorded_hosts[host]} -> {root}")
 
     selftest = recorded.get("selftest_roots", [])
-    for name in selftest:
-        if name in observed.values():
-            changes.append(f"Self-test root `{name}` is now used by a host: pick another for selftest_roots")
+    clashes = [name for name in selftest if name in observed.values()]
+    if clashes:
+        # Needs a person: the -DOTA_TLS_SELFTEST build would no longer fail. Not a file change, so fail the run (the
+        # workflow then opens or updates one "check failed" issue instead of a new one every week).
+        print(f"error: self-test root(s) now used by a GitHub host: {', '.join(clashes)}. Pick other roots for "
+              "selftest_roots in Firmware/BlueSMiRF-v2/certs/github-hosts.json.")
+        return 1
     needed = []
     for name in list(observed.values()) + backups + selftest:
         if name not in needed:

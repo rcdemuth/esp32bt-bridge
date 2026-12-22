@@ -63,16 +63,40 @@ class ManifestTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             make_ota_manifest.build_manifest("r/x", "v1.0", [])
 
+    def test_stack_rules(self):
+        manifest = make_ota_manifest.build_manifest(
+            "o/r",
+            "v2.0",
+            [
+                ("bluesmirf-v2", self.bin_a, "Bluedroid+NimBLE"),
+                ("esp32c3-devkit", self.bin_b),
+                ("esp32c3-devkit-nimble", self.bin_b, "NimBLE"),
+            ],
+        )
+        stacks = {c["Board"]: c["Stack"] for c in manifest["Configurations"]}
+        self.assertEqual(stacks, {"bluesmirf-v2": "Bluedroid+NimBLE", "esp32c3-devkit": "Bluedroid",
+                                  "esp32c3-devkit-nimble": "NimBLE"})
+        # A NimBLE id must never point at an image with Bluedroid, and the reverse
+        with self.assertRaises(ValueError):
+            make_ota_manifest.build_manifest("o/r", "v2.0", [("esp32c3-devkit-nimble", self.bin_b, "Bluedroid")])
+        with self.assertRaises(ValueError):
+            make_ota_manifest.build_manifest("o/r", "v2.0", [("esp32c3-devkit", self.bin_b, "NimBLE")])
+        with self.assertRaises(ValueError):
+            make_ota_manifest.build_manifest("o/r", "v2.0", [("esp32c3-devkit", self.bin_b, "Fluoride")])
+
     def test_cli(self):
         out = os.path.join(self.tmp.name, "m.json")
         subprocess.run(
-            [sys.executable, TOOL, "--repo", "o/r", "--tag", "v2.0", "--out", out, f"bluesmirf-v2={self.bin_a}"],
+            [sys.executable, TOOL, "--repo", "o/r", "--tag", "v2.0", "--out", out,
+             f"bluesmirf-v2@Bluedroid+NimBLE={self.bin_a}", f"esp32c3-devkit-nimble={self.bin_b}"],
             check=True,
             capture_output=True,
         )
         with open(out) as f:
             data = json.load(f)
         self.assertEqual(data["Configurations"][0]["Board"], "bluesmirf-v2")
+        self.assertEqual(data["Configurations"][0]["Stack"], "Bluedroid+NimBLE")
+        self.assertEqual(data["Configurations"][1]["Stack"], "NimBLE")
 
 
 if __name__ == "__main__":

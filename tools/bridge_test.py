@@ -14,6 +14,10 @@ Examples:
   python3 tools/bridge_test.py --wired /dev/ttyUSB0 --ble-name BlueSMiRF-BC61 --baud 115200 --bytes 200000
   # One direction only
   python3 tools/bridge_test.py --wired COM5 --spp COM9 --direction to-bt
+  # Compare stacks: 3 runs each, results appended to a JSON lines file
+  python3 tools/bridge_test.py --wired COM5 --ble-name BlueSMiRF-BC61-BLE --label bluedroid --runs 3 --json-out ble.jsonl
+  (AT-BleStack=1, ATW, ATZ)
+  python3 tools/bridge_test.py --wired COM5 --ble-name BlueSMiRF-BC61-BLE --label nimble --runs 3 --json-out ble.jsonl
 
 Exit status 0 = every byte arrived intact.
 Requires: pyserial (pip install pyserial); bleak for --ble-*.
@@ -48,6 +52,12 @@ class Result:
             self.start = time.monotonic()
         self.received += data
         self.end = time.monotonic()
+
+    def summary(self):
+        n = len(self.received)
+        rate = n / (self.end - self.start) if self.start and self.end and self.end > self.start else 0
+        return {"direction": self.name, "expected": len(self.expected), "received": n,
+                "ok": bytes(self.received) == self.expected, "bytes_per_s": round(rate)}
 
     def report(self):
         n = len(self.received)
@@ -109,12 +119,8 @@ def run_spp(args, to_bt, to_wired):
         t.start()
     for t in threads:
         t.join()
-    ok = True
-    if to_bt:
-        ok &= r_bt.report()
-    if to_wired:
-        ok &= r_wired.report()
-    return ok
+    results = [r for r, data in ((r_bt, to_bt), (r_wired, to_wired)) if data]
+    return all([r.report() for r in results]), [r.summary() for r in results]
 
 
 async def run_ble_async(args, to_bt, to_wired):
@@ -167,12 +173,11 @@ async def run_ble_async(args, to_bt, to_wired):
             last = len(r_bt.received)
         await client.stop_notify(NUS_TX)
 
-    ok = True
-    if to_bt:
-        ok &= r_bt.report()
-    if to_wired:
-        ok &= r_wired.report()
-    return ok
+    results = [r for r, data in ((r_bt, to_bt), (r_wired, to_wired)) if data]
+    summaries = [r.summary() for r in results]
+    for summary in summaries:
+        summary["mtu"] = mtu
+    return all([r.report() for r in results]), summaries
 
 
 def main():
@@ -188,6 +193,9 @@ def main():
     parser.add_argument("--rtscts", action="store_true", help="Use RTS/CTS on the wired port (AT-FlowControl=1)")
     parser.add_argument("--timeout", type=float, default=10.0, help="Seconds without data before giving up")
     parser.add_argument("--seed", type=int, default=None, help="Random seed (default: random)")
+    parser.add_argument("--runs", type=int, default=1, help="Repeat the test this many times")
+    parser.add_argument("--label", default="", help="Label stored with each result (e.g. bluedroid, nimble)")
+    parser.add_argument("--json-out", help="Append one JSON line per direction and run to this file")
     args = parser.parse_args()
 
     if args.seed is not None:
@@ -206,14 +214,26 @@ def main():
                 data[i] = ord("A")
         return bytes(data)
 
-    to_bt = payload(args.bytes) if args.direction in ("both", "to-bt") else b""
-    to_wired = payload(args.bytes) if args.direction in ("both", "to-wired") else b""
+    all_ok = True
+    for run in range(1, args.runs + 1):
+        to_bt = payload(args.bytes) if args.direction in ("both", "to-bt") else b""
+        to_wired = payload(args.bytes) if args.direction in ("both", "to-wired") else b""
+        if args.runs > 1:
+            print(f"--- run {run}/{args.runs}")
+        if args.spp:
+            ok, summaries = run_spp(args, to_bt, to_wired)
+        else:
+            ok, summaries = asyncio.run(run_ble_async(args, to_bt, to_wired))
+        all_ok &= ok
+        if args.json_out:
+            import json
 
-    if args.spp:
-        ok = run_spp(args, to_bt, to_wired)
-    else:
-        ok = asyncio.run(run_ble_async(args, to_bt, to_wired))
-    sys.exit(0 if ok else 1)
+            with open(args.json_out, "a") as handle:
+                for summary in summaries:
+                    summary.update({"label": args.label, "run": run, "baud": args.baud,
+                                    "link": "spp" if args.spp else "ble"})
+                    handle.write(json.dumps(summary) + "\n")
+    sys.exit(0 if all_ok else 1)
 
 
 if __name__ == "__main__":

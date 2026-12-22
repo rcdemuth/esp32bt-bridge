@@ -9,6 +9,7 @@
 
 #include "../../Firmware/BlueSMiRF-v2/src/BridgeCore/BoardTable.h"
 #include "../../Firmware/BlueSMiRF-v2/src/BridgeCore/Version.h"
+#include "../../Firmware/BlueSMiRF-v2/src/BridgeCore/BleStackConfig.h"
 
 // settings.h expects these from the firmware
 #define PIN_UNDEFINED 255
@@ -167,12 +168,16 @@ static void testSettings()
     // The v1 layout is frozen: firmware v1.x stored exactly this many bytes. The Xtensa and x86-64 layouts are the
     // same (no pointer or long members).
     CHECK_MSG(sizeof(SettingsV1) == 280, "sizeof(SettingsV1) = %zu", sizeof(SettingsV1));
-    CHECK(sizeof(Settings) != sizeof(SettingsV1)); // loadSettings() tells them apart by length
+    CHECK_MSG(sizeof(SettingsV2) == 292, "sizeof(SettingsV2) = %zu", sizeof(SettingsV2)); // PR #4 builds, frozen
+    CHECK(sizeof(Settings) != sizeof(SettingsV1)); // loadSettings() tells layouts apart by length
+    CHECK(sizeof(Settings) != sizeof(SettingsV2));
 
     // Defaults
     Settings defaults;
     CHECK(defaults.btType == BLUETOOTH_RADIO_DEFAULT);
     CHECK(defaults.btPairingMode == BT_PAIRING_JUST_WORKS);
+    CHECK(defaults.serialPartialFrameTimeoutMs == 0); // Robert's decision 2026-12-22
+    CHECK(defaults.bleStack == BLE_STACK_BLUEDROID);    // NimBLE is opt-in
     CHECK(defaults.uartTxPin == PIN_SETTING_DEFAULT);
     CHECK(defaults.baudRate == 115200);
     CHECK(std::strcmp(defaults.btPin, "1234") == 0);
@@ -249,7 +254,7 @@ static void testSettings()
     CHECK(now.btType == BLUETOOTH_RADIO_SPP); // An upgraded SPP unit stays SPP
     CHECK(now.btWriteTaskCore == 0 && now.btWriteTaskPriority == 3);
     CHECK(now.flowControl && now.invertCts && now.invertRts);
-    CHECK(now.serialPartialFrameTimeoutMs == 10);
+    CHECK(now.serialPartialFrameTimeoutMs == 0); // v1.x never applied it: 0 keeps how those units behaved
     CHECK(now.rtsStartSendingPercent == 30 && now.rtsStopSendingPercent == 6);
     CHECK(now.serialReceiveBufferSize == 12345 && now.serialTransmitBufferSize == 23456);
     CHECK(now.uartReceiveBufferSize == 34567);
@@ -266,11 +271,64 @@ static void testSettings()
 
     // New fields start at their defaults
     CHECK(now.btPairingMode == BT_PAIRING_JUST_WORKS);
-    CHECK(now.bleWriteTimeoutMs == 250);
+    CHECK(now.bleStack == BLE_STACK_BLUEDROID);
     CHECK(now.uartTxPin == PIN_SETTING_DEFAULT && now.uartRxPin == PIN_SETTING_DEFAULT);
     CHECK(now.ctsPin == PIN_SETTING_DEFAULT && now.rtsPin == PIN_SETTING_DEFAULT);
     CHECK(now.statusLedPin == PIN_SETTING_DEFAULT && now.connectLedPin == PIN_SETTING_DEFAULT);
     CHECK(now.rgbLedPin == PIN_SETTING_DEFAULT && now.pairButtonPin == PIN_SETTING_DEFAULT);
+}
+
+static void testSettingsV2()
+{
+    // Layout 2 (PR #4 pre-release builds): every value kept except bleWriteTimeoutMs (removed) and a partial-frame
+    // timeout still at the old default 50 (becomes 0)
+    SettingsV2 old;
+    std::strcpy(old.btNickname, "Rover");
+    old.btType = BLUETOOTH_RADIO_BLE;
+    old.baudRate = 460800;
+    old.serialPartialFrameTimeoutMs = 50;
+    old.btPairingMode = BT_PAIRING_CONFIRM_BUTTON;
+    old.bleWriteTimeoutMs = 999;
+    old.uartTxPin = 17;
+    old.uartRxPin = 16;
+    old.ctsPin = 18;
+    old.rtsPin = 19;
+    old.statusLedPin = 4;
+    old.connectLedPin = 5;
+    old.rgbLedPin = 48;
+    old.pairButtonPin = 0;
+
+    Settings now;
+    migrateSettingsV2(&old, &now);
+    CHECK(std::strcmp(now.btNickname, "Rover") == 0);
+    CHECK(now.btType == BLUETOOTH_RADIO_BLE);
+    CHECK(now.baudRate == 460800);
+    CHECK(now.serialPartialFrameTimeoutMs == 0);
+    CHECK(now.btPairingMode == BT_PAIRING_CONFIRM_BUTTON);
+    CHECK(now.uartTxPin == 17 && now.uartRxPin == 16 && now.ctsPin == 18 && now.rtsPin == 19);
+    CHECK(now.statusLedPin == 4 && now.connectLedPin == 5 && now.rgbLedPin == 48 && now.pairButtonPin == 0);
+    CHECK(now.bleStack == BLE_STACK_BLUEDROID);
+
+    old.serialPartialFrameTimeoutMs = 20; // Explicitly set by the user: kept
+    migrateSettingsV2(&old, &now);
+    CHECK(now.serialPartialFrameTimeoutMs == 20);
+}
+
+static void testBleStacks()
+{
+    // Images with both stacks: NimBLE only for BLE-only mode with AT-BleStack=1
+    CHECK(bleStackFor(1, BLE_STACK_NIMBLE, true, true) == BLE_STACK_NIMBLE);
+    CHECK(bleStackFor(1, BLE_STACK_BLUEDROID, true, true) == BLE_STACK_BLUEDROID);
+    CHECK(bleStackFor(0, BLE_STACK_NIMBLE, true, true) == BLE_STACK_BLUEDROID); // SPP needs Bluedroid
+    CHECK(bleStackFor(3, BLE_STACK_NIMBLE, true, true) == BLE_STACK_BLUEDROID); // SPP+BLE needs Bluedroid
+    // Single-stack images use what they have
+    CHECK(bleStackFor(1, BLE_STACK_NIMBLE, true, false) == BLE_STACK_BLUEDROID);
+    CHECK(bleStackFor(1, BLE_STACK_BLUEDROID, false, true) == BLE_STACK_NIMBLE);
+    // Update ids: only NimBLE-only images get "-nimble", so an update never swaps the stack
+    CHECK(std::strcmp(otaVariantSuffix(true, false), "") == 0);
+    CHECK(std::strcmp(otaVariantSuffix(true, true), "") == 0);
+    CHECK(std::strcmp(otaVariantSuffix(false, true), "-nimble") == 0);
+    CHECK(std::strcmp(bleStackName(BLE_STACK_NIMBLE), "NimBLE") == 0);
 }
 
 int main()
@@ -278,6 +336,8 @@ int main()
     testBoardTable();
     testVersion();
     testSettings();
+    testSettingsV2();
+    testBleStacks();
     std::printf("%d checks, %d failures\n", checks, failures);
     return failures == 0 ? 0 : 1;
 }

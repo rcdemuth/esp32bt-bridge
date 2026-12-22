@@ -33,6 +33,12 @@ ESP32_INDEX_URL="https://espressif.github.io/arduino-esp32/package_esp32_index.j
 LIBRARIES=(
   "JC_Button@2.1.2"       # Same pin as BlueSMiRF-v2 and RTK Everywhere v3.5
   "ArduinoJson@7.4.2"     # Same pin as RTK Everywhere v3.5. Firmware update manifest.
+  # BLE on Bluedroid: BleBufferedSerial, as RTK Everywhere v3.5. RTKE installs sparkfun/ESP32_BleSerial from git
+  # (unpinned); its code is identical to ESP32_BleSerial 3.0.1 (upstream merged SparkFun's changes). MIT.
+  "ESP32_BleSerial@3.0.1"
+  # BLE on NimBLE (BLE-only mode; bluesmirf-v2 and *-nimble targets): NimBLE host and its own NimBLEStreamServer
+  # (added in 2.4.0, 2026-03-20). Apache-2.0. Used unmodified; configured only by NIMBLE_FLAGS below.
+  "NimBLE-Arduino@2.6.1"
 )
 ARDUINO_CLI_VERSION="1.6.1"
 DEFAULT_TARGET="bluesmirf-v2"
@@ -46,22 +52,45 @@ OUT_ROOT="$REPO_ROOT/build"
 CACHE_ROOT="$REPO_ROOT/.build-cache"
 SKETCH="Firmware/BlueSMiRF-v2"
 
-BOARD_TARGETS=(bluesmirf-v2 esp32-devkit esp32s3-devkit esp32c3-devkit esp32c6-devkit)
+BOARD_TARGETS=(bluesmirf-v2 esp32-devkit esp32s3-devkit esp32c3-devkit esp32c6-devkit
+               esp32-devkit-nimble esp32s3-devkit-nimble esp32c3-devkit-nimble)
+
+# NimBLE-Arduino configuration (passed to C and C++ files): peripheral only, one connection (the bridge serves one
+# BLE client, like the Bluedroid build), more mbufs so several MTU-sized notifications can be in flight, preferred
+# ATT MTU 515: payloads of at most 512 bytes (the attribute size limit, NimBLE rejects longer writes; Bluedroid's
+# library caps its packets at 512 too). NimBLEStream also sizes its notification buffer from this define.
+# Configured through NimBLE-Arduino's documented CONFIG_BT_NIMBLE_* defines; the library itself is not edited.
+# bluetoothNimble.cpp relies on MAX_CONNECTIONS=1 (it clears the TX stream on connect/disconnect).
+NIMBLE_FLAGS="-DCONFIG_BT_NIMBLE_ROLE_CENTRAL_DISABLED -DCONFIG_BT_NIMBLE_ROLE_OBSERVER_DISABLED -DCONFIG_BT_NIMBLE_MAX_CONNECTIONS=1 -DCONFIG_BT_NIMBLE_MSYS1_BLOCK_COUNT=24 -DCONFIG_BT_NIMBLE_ATT_PREFERRED_MTU=515"
 TOOL_TARGETS=(HardwareTest Buttons SerialToSerialBT)
 
 log() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 die() { printf '\033[1;31mERROR:\033[0m %s\n' "$*" >&2; exit 1; }
 
 # ---- Board build settings (pins live in Firmware/BlueSMiRF-v2/src/BridgeCore/BoardTable.h) -----------------
-# Sets: FQBN CHIP BOARD_DEFINE PARTITIONS_CSV APP_MAX FLASH_SIZE BOOTLOADER_ADDR
+# Sets: FQBN CHIP BOARD_DEFINE PARTITIONS_CSV APP_MAX FLASH_SIZE BOOTLOADER_ADDR BLE_STACKS
+#   BLE_STACKS: 1 = Bluedroid only, 2 = NimBLE only (<board>-nimble), 3 = both (AT-BleStack picks at boot)
 board_config() {
+  BLE_STACKS=1
+  if [[ "$1" == *-nimble ]]; then
+    # Same board, NimBLE-only image (BLE only, no Classic SPP). Separate image so it fits 4 MB boards.
+    board_config "${1%-nimble}" || return 1
+    [[ "$1" == bluesmirf-v2-nimble ]] && return 1 # The bluesmirf-v2 image already contains NimBLE
+    # ESP32-C6: NimBLE-Arduino on core 3.0.7 takes its mutexes from a fixed pool of 4 (na_npl_freertos_mempool_init),
+    # the NimBLE host uses 3-4, and the NUS needs one per NimBLEStreamServer buffer: the streams cannot start.
+    # docs/BLUETOOTH.md "ESP32-C6".
+    [[ "$1" == esp32c6-devkit-nimble ]] && return 1
+    BLE_STACKS=2
+    return 0
+  fi
   case "$1" in
     bluesmirf-v2)
       # ESP32-PICO-MINI-02: 8 MB flash, 2 MB PSRAM. FlashSize=8M is required: app1 sits at 0x3D0000.
       FQBN="esp32:esp32:esp32:FlashSize=8M,PSRAM=enabled,DebugLevel=${DEBUG_LEVEL}"
       CHIP=esp32; BOARD_DEFINE=BRIDGE_BOARD_BLUESMIRF_V2
       PARTITIONS_CSV="Firmware/BlueSMiRF_Partitions.csv"; APP_MAX=3932160   # 0x3C0000
-      FLASH_SIZE=8MB; BOOTLOADER_ADDR=0x1000 ;;
+      FLASH_SIZE=8MB; BOOTLOADER_ADDR=0x1000
+      BLE_STACKS=3 ;; # 3.75 MB app slots: room for Bluedroid and NimBLE, AT-BleStack selects at boot
     esp32-devkit)
       FQBN="esp32:esp32:esp32:FlashSize=4M,PSRAM=disabled,DebugLevel=${DEBUG_LEVEL}"
       CHIP=esp32; BOARD_DEFINE=BRIDGE_BOARD_ESP32_DEVKIT
@@ -157,24 +186,38 @@ build_board() {
   local name="esp32bt-bridge_${target}_${ver}"
   mkdir -p "$work" "$out"
 
-  # The core copies <build.path>/partitions.csv only if it does not exist, so placing ours there selects it
-  # without modifying the installed core. A partitions.csv in the sketch folder (Arduino IDE instructions) would
-  # override it for every board.
-  [[ -f "$SKETCH/partitions.csv" ]] && die "Remove $SKETCH/partitions.csv: it overrides the per-board partition table"
-  cp "$PARTITIONS_CSV" "$work/partitions.csv"
+  # Partition table: the core uses <sketch>/partitions.csv when it exists (platform.txt prebuild hook 1). It is put
+  # there for this build only (git-ignored) and removed afterwards. (A copy in the build folder is not enough:
+  # arduino-cli wipes the build folder when build options change, and the core then falls back to its default
+  # table. The check after the build catches any wrong table.)
+  cp "$PARTITIONS_CSV" "$SKETCH/partitions.csv"
+  trap 'rm -f "$REPO_ROOT/$SKETCH/partitions.csv"' EXIT
 
-  # Core 3.x keeps "-MMD -c" in compiler.cpp.extra_flags (platform.txt), so it must stay at the front
-  local flags="-MMD -c -DFIRMWARE_VERSION_MAJOR=${FIRMWARE_VERSION_MAJOR} -DFIRMWARE_VERSION_MINOR=${FIRMWARE_VERSION_MINOR} -DBRIDGE_BOARD=${BOARD_DEFINE} ${EXTRA_CPPFLAGS}"
+  # Core 3.x keeps "-MMD -c" in compiler.c/cpp.extra_flags (platform.txt), so it must stay at the front.
+  # The same defines go to C and C++ files: NimBLE's host is C and must see the same configuration.
+  local defines="-DFIRMWARE_VERSION_MAJOR=${FIRMWARE_VERSION_MAJOR} -DFIRMWARE_VERSION_MINOR=${FIRMWARE_VERSION_MINOR} -DBRIDGE_BOARD=${BOARD_DEFINE} -DBRIDGE_BLE_STACKS=${BLE_STACKS}"
+  (( BLE_STACKS & 2 )) && defines+=" ${NIMBLE_FLAGS}"
+  local stacks_name=([1]="Bluedroid" [2]="NimBLE" [3]="Bluedroid+NimBLE")
 
-  log "[$target] Compiling ($FQBN, core ${ESP32_CORE_VERSION}, firmware ${ver})"
+  log "[$target] Compiling ($FQBN, core ${ESP32_CORE_VERSION}, BLE ${stacks_name[$BLE_STACKS]}, firmware ${ver})"
   cli compile --fqbn "$FQBN" --build-path "$work" --warnings default \
-    --build-property "compiler.cpp.extra_flags=${flags}" \
+    --build-property "compiler.cpp.extra_flags=-MMD -c ${defines} ${EXTRA_CPPFLAGS}" \
+    --build-property "compiler.c.extra_flags=-MMD -c ${defines}" \
     --build-property "upload.maximum_size=${APP_MAX}" \
-    "$SKETCH"
+    "$SKETCH" | tee "$CACHE_ROOT/$target.compile.log" # Outside the build folder (arduino-cli may wipe it)
+
+  rm -f "$SKETCH/partitions.csv"
 
   local data_dir core_path
   data_dir="$("$ARDUINO_CLI" config get directories.data 2>/dev/null || echo "$HOME/.arduino15")"
   core_path="$data_dir/packages/esp32/hardware/esp32/${ESP32_CORE_VERSION}"
+
+  # The image must carry this board's partition table: app0 must be exactly APP_MAX bytes
+  local app0
+  app0=$(python3 "$core_path/tools/gen_esp32part.py" "$work/BlueSMiRF-v2.ino.partitions.bin" 2>/dev/null \
+         | awk -F, '$1=="app0"{print $5}')
+  [[ "$app0" == "$(( APP_MAX / 1024 ))K" ]] \
+    || die "[$target] Wrong partition table in the image (app0=${app0:-missing}, expected $(( APP_MAX / 1024 ))K)"
 
   rm -f "$out"/*.bin "$out/SHA256SUMS.txt"
   cp "$work/BlueSMiRF-v2.ino.bin" "$out/${name}.bin"
@@ -200,9 +243,12 @@ $BOOTLOADER_ADDR bootloader.bin
 # or, for a blank board: 0x0 ${name}_FULL.bin
 EOF
 
-  local size
+  local size ram
   size=$(stat -c %s "$out/${name}.bin")
-  log "[$target] App image ${size} bytes of ${APP_MAX} ($(( size * 100 / APP_MAX ))%)"
+  ram=$(sed -n 's/^Global variables use \([0-9]*\) bytes.*/\1/p' "$CACHE_ROOT/$target.compile.log" | tail -1)
+  log "[$target] App image ${size} bytes of ${APP_MAX} ($(( size * 100 / APP_MAX ))%), static RAM ${ram:-?} bytes"
+  printf 'target=%s\nble_stacks=%s\napp_bytes=%s\napp_partition_bytes=%s\nstatic_ram_bytes=%s\n' \
+    "$target" "${stacks_name[$BLE_STACKS]}" "$size" "$APP_MAX" "${ram:-}" > "$out/size.txt"
   (cd "$out" && sha256sum ./*.bin > SHA256SUMS.txt)
   log "[$target] Done -> build/$target/"
 }
@@ -258,6 +304,7 @@ fi
 needs_toolchain=0
 for t in "${targets[@]}"; do
   if is_board "$t" || is_tool "$t"; then needs_toolchain=1;
+  elif [[ "$t" == esp32c6-devkit-nimble ]]; then die "No esp32c6-devkit-nimble image: NimBLE streams cannot start on the C6 (docs/BLUETOOTH.md)"
   elif [[ "$t" != "test" && "$t" != "web" ]]; then die "Unknown target '$t'. Targets: $(./build.sh --list | tr '\n' ' ')"; fi
 done
 [[ $needs_toolchain -eq 1 ]] && setup_toolchain

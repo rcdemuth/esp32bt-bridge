@@ -56,7 +56,10 @@ export const ConfiguratorView: React.FC<ConfiguratorViewProps> = ({ onApplied })
     const lines: string[] = ['$$$', 'AT'];
 
     if (form.btNickname !== current.btNickname) lines.push(`AT-BluetoothNickname=${form.btNickname}`);
+    // Order matters: NimBLE needs BLE-only mode first; SPP needs Bluedroid first
+    if (form.bleStack !== current.bleStack && form.bleStack === 0) lines.push('AT-BleStack=0');
     if (form.btType !== current.btType) lines.push(`AT-BluetoothType=${form.btType}`);
+    if (form.bleStack !== current.bleStack && form.bleStack === 1) lines.push('AT-BleStack=1');
     if (form.btPairingMode !== current.btPairingMode) lines.push(`AT-BluetoothPairingMode=${form.btPairingMode}`);
     if (form.btPairedMac !== current.btPairedMac) lines.push(`AT-BluetoothPairedMac=${form.btPairedMac}`);
     if (form.btPairedName !== current.btPairedName) lines.push(`AT-BluetoothPairedName=${form.btPairedName}`);
@@ -221,7 +224,11 @@ export const ConfiguratorView: React.FC<ConfiguratorViewProps> = ({ onApplied })
               <label className="block text-slate-300 font-medium mb-1">Radio Protocol</label>
               <select
                 value={form.btType}
-                onChange={e => handleChange('btType', parseInt(e.target.value, 10) as any)}
+                onChange={e => {
+                  const next = parseInt(e.target.value, 10) as any;
+                  handleChange('btType', next);
+                  if (next !== 1 && form.bleStack === 1) handleChange('bleStack', 0); // SPP modes need Bluedroid
+                }}
                 className="w-full bg-slate-950 border border-slate-800 rounded px-2.5 py-1.5 font-mono text-slate-200 focus:outline-none focus:border-red-500"
               >
                 <option value={3} disabled={!sppAllowed}>3 - SPP + BLE at the same time{sppAllowed ? ' (default)' : ' (needs ESP32)'}</option>
@@ -240,6 +247,25 @@ export const ConfiguratorView: React.FC<ConfiguratorViewProps> = ({ onApplied })
                 </div>
               )}
             </div>
+
+            {board.hasNimble && (
+              <div>
+                <label className="block text-slate-300 font-medium mb-1">BLE Stack (BLE-only mode)</label>
+                <select
+                  value={form.bleStack}
+                  disabled={form.btType !== 1}
+                  onChange={e => handleChange('bleStack', parseInt(e.target.value, 10))}
+                  className="w-full bg-slate-950 border border-slate-800 rounded px-2.5 py-1.5 font-mono text-slate-200 focus:outline-none focus:border-red-500 disabled:opacity-50"
+                >
+                  <option value={0}>0 - Bluedroid (ESP32_BleSerial, default)</option>
+                  <option value={1}>1 - NimBLE (NimBLEStreamServer)</option>
+                </select>
+                <span className="text-[10px] text-slate-500">
+                  AT-BleStack, applied after ATW + ATZ. NimBLE only with Radio Protocol 1 (BLE); SPP needs Bluedroid.
+                  The ESP32, S3 and C3 dev kits use separate -nimble firmware images instead (none for the C6).
+                </span>
+              </div>
+            )}
 
             <div>
               <label className="block text-slate-300 font-medium mb-1">SPP Pairing Mode</label>

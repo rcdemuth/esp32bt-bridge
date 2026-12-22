@@ -1,19 +1,24 @@
 /*
-  Bluetooth transports for esp32bt-bridge.
+  Bluetooth transports for esp32bt-bridge (pattern from SparkFun RTK Everywhere v3.5 bluetoothSelect.h).
 
-  BTSerialInterface is the common byte-stream API used by Bluetooth.ino and the bridge tasks. Two transports:
-    BTClassicSerial  Classic Bluetooth SPP. Local copy of the BluetoothSerial library from SparkFun RTK Everywhere
-                     v3.5 (runtime RX/TX queue sizes, PSRAM queues, ACL tracking) plus the BlueSMiRF connect
-                     timeouts. Original ESP32 only.
-    BTLESerial       BLE Nordic UART Service (src/BleNus/BleNusSerial). Every chip.
+  BTSerialInterface (bluetoothInterface.h) is the byte-stream API used by Bluetooth.ino and the bridge tasks.
+    BTClassicSerial  Classic Bluetooth SPP. Local copy of the BluetoothSerial library from RTK Everywhere v3.5
+                     (runtime RX/TX queue sizes, PSRAM queues, ACL tracking) plus the BlueSMiRF connect timeouts.
+                     Original ESP32 only.
+    BTLESerial       BLE Nordic UART Service on Bluedroid: ESP32_BleSerial 3.0.1 BleBufferedSerial, used as
+                     RTK Everywhere v3.5 uses it. Default BLE transport; the only one next to SPP.
+    BTNimbleSerial   BLE Nordic UART Service on NimBLE: NimBLE-Arduino 2.6.1's own NimBLEStreamServer, one stream
+                     per NUS characteristic. Optional, BLE-only mode, see bluetoothNimble.h.
 
-  Both can run at once (BLUETOOTH_RADIO_SPP_AND_BLE), as in RTK Everywhere. Pairing/discovery calls that only exist
-  for SPP (connect as master, discoverAsync) are called on BTClassicSerial directly.
+  BLE comes from maintained libraries used as normal dependencies; this file only adapts them to the interface.
+  SPP and BLE can run at once on Bluedroid (BLUETOOTH_RADIO_SPP_AND_BLE), as in RTK Everywhere.
 */
 
 #pragma once
 
 #ifdef COMPILE_BT
+
+#include "bluetoothInterface.h"
 
 #if BRIDGE_HAS_CLASSIC_BT
 // We use a local copy of the BluetoothSerial library so that we can:
@@ -23,36 +28,9 @@
 #include "src/BluetoothSerial/BluetoothSerial.h"
 #endif
 
-#include "src/BleNus/BleNusSerial.h"
-
 extern void systemPrintln(const char *value);
+extern void systemPrintf(const char *format, ...);
 
-class BTSerialInterface
-{
-  public:
-    virtual ~BTSerialInterface()
-    {
-    }
-
-    // localName, isMaster (SPP only), disableBLE (SPP only), rxQueueSize, txQueueSize
-    virtual bool begin(const char *deviceName, bool isMaster, bool disableBLE, uint16_t rxQueueSize,
-                       uint16_t txQueueSize) = 0;
-    virtual void end() = 0;
-    virtual bool setName(const char *deviceName) = 0;
-
-    virtual bool connected() = 0;
-    virtual bool disconnect() = 0;
-
-    virtual void setTimeout(unsigned long timeout) = 0;
-
-    virtual int available() = 0;
-    virtual size_t readBytes(uint8_t *buffer, size_t bufferSize) = 0;
-    virtual int read() = 0;
-
-    virtual size_t write(const uint8_t *buffer, size_t size) = 0;
-    virtual size_t write(uint8_t value) = 0;
-    virtual void flush() = 0;
-};
 
 #if BRIDGE_HAS_CLASSIC_BT
 
@@ -140,70 +118,156 @@ class BTClassicSerial : public BTSerialInterface, public BluetoothSerial
 
 #endif // BRIDGE_HAS_CLASSIC_BT
 
-// BLE Nordic UART Service. LEDs stay with the firmware (no led_pin, unlike ESP32_BleSerial which defaults to GPIO13,
-// the BlueSMiRF CONNECT LED).
-class BTLESerial : public BTSerialInterface, public BleNusSerial
+#if BRIDGE_HAS_BLUEDROID
+
+#include <BleBufferedSerial.h> // ESP32_BleSerial by Avinab Malla, 3.0.1 (http://librarymanager/All#ESP32_BleSerial)
+#include <BleSerialServer.h>
+#include <esp_gap_ble_api.h>
+
+// BLE on Bluedroid: ESP32_BleSerial's BleBufferedSerial with the library's default queue (10 packets), TX timeout
+// (200 ms) and notify delay (20 ms), as RTK Everywhere v3.5. Known limits and why they are fine for GNSS rates:
+// docs/BLUETOOTH.md.
+class BTLESerial : public BTBleInterface, public BleBufferedSerial
 {
   public:
     bool begin(const char *deviceName, bool isMaster, bool disableBLE, uint16_t rxQueueSize, uint16_t txQueueSize)
     {
-        return BleNusSerial::begin(deviceName, rxQueueSize, txQueueSize);
+        // name, service_uuid, rx_uuid, tx_uuid, led_pin. led_pin -1: the library must not drive GPIO13, the
+        // BlueSMiRF CONNECT LED (RTK Everywhere passes -1 since v2.1).
+        BleBufferedSerial::begin(deviceName, BLE_NUS_SERVICE_UUID, BLE_NUS_RX_UUID, BLE_NUS_TX_UUID, -1);
+        return BleBufferedSerial::isStarted();
     }
 
     void end()
     {
-        BleNusSerial::end();
+        BleBufferedSerial::end();
     }
 
+    // The GAP name; advertising restarts so scanners see it (Arduino BLE API)
     bool setName(const char *deviceName)
     {
-        return BleNusSerial::setName(deviceName);
+        if (esp_ble_gap_set_device_name(deviceName) != ESP_OK)
+            return false;
+        if (!connected())
+        {
+            BLEDevice::stopAdvertising();
+            BLEDevice::startAdvertising();
+        }
+        return true;
     }
 
     bool connected()
     {
-        return BleNusSerial::connected();
+        return BleBufferedSerial::connected();
     }
 
+    // ATH: the library has no disconnect call. Its public BleSerialServer singleton holds the Arduino BLEServer.
     bool disconnect()
     {
-        return BleNusSerial::disconnect();
+        BLEServer *server = BleSerialServer::getInstance().Server;
+        if ((server == nullptr) || (server->getConnectedCount() == 0))
+            return false;
+        server->disconnect(server->getConnId());
+        return true;
     }
 
     void setTimeout(unsigned long timeout)
     {
-        BleNusSerial::setTimeout(timeout);
+        BleBufferedSerial::setTimeout(timeout);
     }
 
     int available()
     {
-        return BleNusSerial::available();
+        return BleBufferedSerial::available();
     }
 
     size_t readBytes(uint8_t *buffer, size_t bufferSize)
     {
-        return BleNusSerial::readBytes(buffer, bufferSize);
+        return BleBufferedSerial::readBytes(buffer, bufferSize);
     }
 
     int read()
     {
-        return BleNusSerial::read();
+        return BleBufferedSerial::read();
     }
 
+    // The bridge hands over 512-byte frames. Pass them on one packet at a time and stop once the link-down callback
+    // has run: the library caches its packet size and resets it only in its disconnect handler, so a size read while
+    // a client leaves can stick to the next connection (docs/BLUETOOTH.md, BleBufferedSerial limits). This only
+    // narrows that window; the cache is private to the library.
     size_t write(const uint8_t *buffer, size_t size)
     {
-        return BleNusSerial::write(buffer, size);
+        size_t done = 0;
+        while ((done < size) && _linkUp)
+        {
+            size_t packet = maxBleTransferSize(); // Below MIN_MTU the library takes nothing and returns 0
+            size_t written = BleBufferedSerial::write(&buffer[done], min(packet, size - done));
+            if (written == 0)
+                break;
+            done += written;
+        }
+        return done;
     }
 
     size_t write(uint8_t value)
     {
-        return BleNusSerial::write(value);
+        return BleBufferedSerial::write(value);
     }
 
     void flush()
     {
-        BleNusSerial::flush();
+        BleBufferedSerial::flush();
     }
+
+    const char *stackName()
+    {
+        return "Bluedroid";
+    }
+
+    const char *libraryName()
+    {
+        return "ESP32_BleSerial 3.0.1 BleBufferedSerial";
+    }
+
+    void setLinkCallback(BleLinkCallback callback)
+    {
+        _bridgeCallback = callback;
+        BleBufferedSerial::setConnectCallback(onLink);
+    }
+
+    // The library does not report subscriptions; it sends once the peer MTU is 55 or more (MTU - 5 >= 50)
+    bool readyForData()
+    {
+        return connected();
+    }
+
+    void printStatus()
+    {
+        // The library exposes connection state and its packet size (peer MTU - 5, only meaningful while connected)
+        if (connected())
+            systemPrintf("  BLE (%s, %s): connected, packet size %d bytes%s\r\n", stackName(), libraryName(),
+                         maxBleTransferSize(),
+                         (maxBleTransferSize() < MIN_MTU) ? " (no data until the phone negotiates an MTU of 55 or more)" : "");
+        else
+            systemPrintf("  BLE (%s, %s): not connected\r\n", stackName(), libraryName());
+    }
+
+  private:
+    // Link state from the library's connect callback (Bluedroid task), then the bridge's own callback
+    static void onLink(bool connected)
+    {
+        _linkUp = connected;
+        if (_bridgeCallback != nullptr)
+            _bridgeCallback(connected);
+    }
+    static inline volatile bool _linkUp = false;
+    static inline BleLinkCallback _bridgeCallback = nullptr;
 };
+
+#endif // BRIDGE_HAS_BLUEDROID
+
+#if BRIDGE_HAS_NIMBLE
+#include "bluetoothNimble.h" // BTNimbleSerial
+#endif
 
 #endif // COMPILE_BT

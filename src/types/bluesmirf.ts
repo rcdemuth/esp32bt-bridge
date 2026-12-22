@@ -11,10 +11,11 @@ export interface BridgeBoard {
   hasClassicBt: boolean;
   pinsFixed: boolean;
   uart: string;
+  hasNimble?: boolean; // Image contains NimBLE next to Bluedroid (AT-BleStack). ESP32/S3/C3 dev kits use separate -nimble images (none for the C6).
 }
 
 export const BRIDGE_BOARDS: BridgeBoard[] = [
-  { id: 'bluesmirf-v2', name: 'SparkFun BlueSMiRF v2', chip: 'ESP32', hasClassicBt: true, pinsFixed: true, uart: 'TX 1, RX 3, CTS 19, RTS 22' },
+  { id: 'bluesmirf-v2', name: 'SparkFun BlueSMiRF v2', chip: 'ESP32', hasClassicBt: true, pinsFixed: true, uart: 'TX 1, RX 3, CTS 19, RTS 22', hasNimble: true },
   { id: 'esp32-devkit', name: 'ESP32 DevKit (WROOM-32)', chip: 'ESP32', hasClassicBt: true, pinsFixed: false, uart: 'TX 1, RX 3 (USB port)' },
   { id: 'esp32s3-devkit', name: 'ESP32-S3-DevKitC-1', chip: 'ESP32-S3', hasClassicBt: false, pinsFixed: false, uart: 'TX 43, RX 44 (USB-UART port)' },
   { id: 'esp32c3-devkit', name: 'ESP32-C3-DevKitM-1', chip: 'ESP32-C3', hasClassicBt: false, pinsFixed: false, uart: 'TX 21, RX 20' },
@@ -39,6 +40,7 @@ export interface BlueSMiRFSettings {
   btTxSize: number;               // default 10240
   btType: BluetoothRadioType;     // 0=SPP, 1=BLE, 2=OFF, 3=SPP+BLE
   btPairingMode: number;          // 0 = Just Works + legacy PIN, 1 = confirm code with PAIR button
+  bleStack: number;               // 0 = Bluedroid, 1 = NimBLE (BLE-only mode, images with NimBLE)
   btReadTaskCore: number;
   btReadTaskPriority: number;
   btWriteTaskCore: number;
@@ -53,7 +55,7 @@ export interface BlueSMiRFSettings {
   serialReceiveBufferSize: number;// default 512000
   serialTransmitBufferSize: number;// default 512000
   baudRate: number;               // default 115200 (SerialSpeed)
-  serialPartialFrameTimeoutMs: number; // default 50
+  serialPartialFrameTimeoutMs: number; // default 0 (send at once)
   uartTxPin: number;              // 255 = board default, 254 = none (generic boards only)
   uartRxPin: number;
   ctsPin: number;
@@ -86,6 +88,7 @@ export const DEFAULT_SETTINGS: BlueSMiRFSettings = {
   btTxSize: 10240,
   btType: 3,
   btPairingMode: 0,
+  bleStack: 0,
   btReadTaskCore: 1,
   btReadTaskPriority: 1,
   btWriteTaskCore: 1,
@@ -99,7 +102,7 @@ export const DEFAULT_SETTINGS: BlueSMiRFSettings = {
   serialReceiveBufferSize: 512000,
   serialTransmitBufferSize: 512000,
   baudRate: 115200,
-  serialPartialFrameTimeoutMs: 50,
+  serialPartialFrameTimeoutMs: 0,
   uartTxPin: 255,
   uartRxPin: 255,
   ctsPin: 255,

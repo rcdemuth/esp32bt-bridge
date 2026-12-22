@@ -14,5 +14,5 @@ echo "== C++ ($CXX): board table, version compare, settings layout and migration
 "$CXX" "${FLAGS[@]}" -o "$OUT/test_core" "$HERE/test_core.cpp"
 "$OUT/test_core"
 
-echo "== Python: OTA manifest generator"
-python3 -m unittest -v "$HERE/test_manifest.py" 2>&1 | tail -n 4
+echo "== Python: OTA manifest generator, pinned GitHub root CAs"
+python3 -W ignore -m unittest "$HERE/test_manifest.py" "$HERE/test_certs.py" 2>&1 | tail -n 4

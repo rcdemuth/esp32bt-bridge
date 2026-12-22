@@ -46,8 +46,11 @@
 #error "This board needs an ESP32-C6 build (FQBN esp32:esp32:esp32c6)"
 #endif
 
-// Classic Bluetooth (SPP) exists only on the original ESP32. Everything else is BLE only.
-#if defined(CONFIG_BT_CLASSIC_ENABLED)
+#include "src/BridgeCore/BleStackConfig.h" // BRIDGE_BLE_STACKS: Bluedroid, NimBLE or both in this image
+
+// Classic Bluetooth (SPP) exists only on the original ESP32, and needs Bluedroid in the image.
+// ESP32-S3/C3/C6 and NimBLE-only images are BLE only.
+#if defined(CONFIG_BT_CLASSIC_ENABLED) && BRIDGE_HAS_BLUEDROID
 #define BRIDGE_HAS_CLASSIC_BT 1
 #else
 #define BRIDGE_HAS_CLASSIC_BT 0

@@ -11,6 +11,13 @@ The host tests check every entry (pins exist on the chip, are not flash/PSRAM pi
 | `esp32s3-devkit` | ESP32-S3-DevKitC-1 | ESP32-S3 | **BLE only** | 4 MB layout (runs on 4/8/16 MB) | `esp32bt-bridge_esp32s3-devkit_vX.Y.bin` |
 | `esp32c3-devkit` | ESP32-C3-DevKitM-1 / DevKitC-02 | ESP32-C3 | **BLE only** | 4 MB | `esp32bt-bridge_esp32c3-devkit_vX.Y.bin` |
 | `esp32c6-devkit` | ESP32-C6-DevKitC-1 | ESP32-C6 | **BLE only** | 4 MB layout (board has 8 MB) | `esp32bt-bridge_esp32c6-devkit_vX.Y.bin` |
+| `<board>-nimble` | Same boards (`esp32-devkit`, `esp32s3-devkit`, `esp32c3-devkit`; none for the C6, see below) | same | **BLE only, NimBLE** | same as the board | `esp32bt-bridge_<board>-nimble_vX.Y.bin` |
+
+The `bluesmirf-v2` image contains both BLE stacks (Bluedroid default, NimBLE with `AT-BleStack=1` in BLE-only mode).
+On the 4 MB boards a second image per board carries NimBLE only, because both stacks do not fit next to two OTA slots.
+A `-nimble` image is BLE only even on the original ESP32 (no Bluedroid, so no SPP), and it updates only from
+`-nimble` releases. The ESP32-C6 has no NimBLE image: NimBLE-Arduino's streams cannot start there on core 3.0.7. See
+[BLUETOOTH.md](BLUETOOTH.md#ble-on-nimble-optional-ble-only-mode-nimble-arduinos-nimblestreamserver).
 
 **BLE only:** Classic Bluetooth (BR/EDR, so SPP) exists only on the original ESP32. ESP32-S3, -C3 and -C6 are
 Bluetooth 5 LE only (Espressif datasheets [D2], [D3], [D4]; the ESP-IDF Bluetooth API for those chips has no Classic

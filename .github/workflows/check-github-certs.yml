@@ -1,0 +1,138 @@
+name: Check GitHub certificates
+
+# Weekly check that the hosts the firmware updater talks to (github.com and the release-asset host it redirects to)
+# still chain to the root CAs pinned in Firmware/BlueSMiRF-v2/certs/github-roots.pem.
+#   No change: one log line, nothing else.
+#   Change: open an issue (says whether devices need a new release), update the PEM and host list, regenerate the
+#   firmware header, build every firmware target here, then update main through a pull request (merged once the
+#   builds in this job passed) and link it in the issue. This workflow never publishes a release.
+#   Failure (any step): an issue or issue comment with the run link, so a broken check is not silent.
+# Pushes and pull requests made with GITHUB_TOKEN do not start other workflows, so the builds run in this job.
+# Opening the pull request needs the repository setting "Allow GitHub Actions to create and approve pull requests"
+# (Settings > Actions > General). Without it the update stays on its branch and the issue says how to finish it.
+
+on:
+  schedule:
+    - cron: "17 6 * * 1" # Mondays 06:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: check-github-certs
+  cancel-in-progress: false
+
+env:
+  ESP32_CORE_VERSION: "3.0.7" # Keep in sync with build.sh
+
+jobs:
+  check:
+    name: Check update host root CAs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Python tools
+        run: python3 -m pip install --quiet certifi cryptography
+
+      - name: Check roots
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -o pipefail
+          python3 tools/check_github_certs.py --summary "$RUNNER_TEMP/cert-summary.md" 2>&1 | tee "$RUNNER_TEMP/check.log"
+
+      - name: Open issue
+        id: issue
+        if: steps.check.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [[ "${{ steps.check.outputs.release_needed }}" == "true" ]]; then
+            title="GitHub changed certificate authority: new firmware release needed"
+          else
+            title="GitHub certificate chain changed (roots already pinned, no release needed)"
+          fi
+          url=$(gh issue create --title "$title" --body-file "$RUNNER_TEMP/cert-summary.md")
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+
+      - name: Cache ESP32 core and libraries
+        if: steps.check.outputs.changed == 'true'
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.arduino15
+            ~/Arduino/libraries
+          key: arduino-esp32-${{ env.ESP32_CORE_VERSION }}-${{ hashFiles('build.sh') }}
+
+      - name: Setup Arduino CLI
+        if: steps.check.outputs.changed == 'true'
+        uses: arduino/setup-arduino-cli@v2
+        with:
+          version: "1.6.1"
+
+      - name: Host tests and every firmware target
+        if: steps.check.outputs.changed == 'true'
+        run: |
+          ./build.sh test
+          ./build.sh boards tools
+
+      - name: Pull request and merge
+        if: steps.check.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ISSUE: ${{ steps.issue.outputs.url }}
+        run: |
+          branch="certs/update-$(date -u +%Y%m%d-%H%M)"
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git checkout -b "$branch"
+          git add Firmware/BlueSMiRF-v2/certs Firmware/BlueSMiRF-v2/src/Ota/GithubRoots.h
+          git commit -m "Update pinned GitHub root CAs (weekly certificate check)"
+          git push origin "$branch"
+          if ! pr_url=$(gh pr create --base main --head "$branch" --title "Update pinned GitHub root CAs" \
+                          --body-file "$RUNNER_TEMP/cert-summary.md" 2> "$RUNNER_TEMP/pr-error.txt"); then
+            cat "$RUNNER_TEMP/pr-error.txt"
+            gh issue comment "$ISSUE" --body "The pull request could not be opened: $(cat "$RUNNER_TEMP/pr-error.txt")
+
+          The tested update is on branch \`$branch\`. Open a pull request from it and merge it:
+          ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/compare/main...${branch}
+          To let this workflow do it next time, turn on Settings > Actions > General > Allow GitHub Actions to create and approve pull requests." \
+              && touch "$RUNNER_TEMP/failure-reported"
+            exit 1
+          fi
+          # Every firmware target and the host tests were built in this job with these changes
+          gh pr merge "$pr_url" --merge --delete-branch
+          gh issue comment "$ISSUE" --body "Pins updated on main by $pr_url (every target built in ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID})."
+
+      - name: Report failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ISSUE: ${{ steps.issue.outputs.url }}
+        run: |
+          [[ -f "$RUNNER_TEMP/failure-reported" ]] && exit 0 # The pull request step already explained it
+          run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          body="The weekly GitHub certificate check failed: $run_url"
+          if [[ -f "$RUNNER_TEMP/check.log" ]] && grep -q "^error" "$RUNNER_TEMP/check.log"; then
+            body="$body
+
+          $(grep "^error" "$RUNNER_TEMP/check.log")"
+          fi
+          if [[ -n "$ISSUE" ]]; then
+            gh issue comment "$ISSUE" --body "$body"
+            exit 0
+          fi
+          title="Weekly GitHub certificate check failed"
+          open=$(gh issue list --state open --search "\"$title\" in:title" --json number -q '.[0].number')
+          if [[ -n "$open" ]]; then
+            gh issue comment "$open" --body "$body"
+          else
+            gh issue create --title "$title" --body "$body
+
+          Check the log. Until it passes, a change in GitHub's certificate authorities would go unnoticed."
+          fi

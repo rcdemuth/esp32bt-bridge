@@ -154,7 +154,8 @@ typedef struct
     uint16_t length = 0; // Used to detect if settings stuct has changed between firmware versions
 } SettingsV1;
 
-// Current settings layout (2). When adding fields: freeze this struct as SettingsV2 and migrate in loadSettings().
+// Settings layout 2: esp32bt-bridge v2.0 before AT-BleStack (PR #4 builds, 2026-12-22).
+// FROZEN: do not edit. loadSettings() migrates NVM written with this layout into Settings.
 typedef struct
 {
     // Bluetooth settings - 'B'
@@ -229,6 +230,90 @@ typedef struct
     uint8_t connectLedPin = PIN_SETTING_DEFAULT;
     uint8_t rgbLedPin = PIN_SETTING_DEFAULT;
     uint8_t pairButtonPin = PIN_SETTING_DEFAULT;
+
+    uint16_t length = 0; // Used to detect if settings stuct has changed between firmware versions
+} SettingsV2;
+
+// Current settings layout (3). When adding fields: freeze this struct as SettingsV3 and migrate in loadSettings().
+typedef struct
+{
+    // Bluetooth settings - 'B'
+    uint8_t btConnectRetries = 5;       // Number of retries of a paired connection
+    uint16_t btConnectTimeoutMs = 3000; // Milliseconds before a paired connection attempt times out
+    uint8_t btEscapeCharacter = '+';    // The character received from the remote system, sought to enter command mode.
+    char btNickname[50] = {0};          // User configurable name to broadcast over Bluetooth during discovery
+    uint8_t btPairedMac[6] = {0};       // MAC address of the unit that the user wants to connect to at startup
+    char btPairedName[50] = {0};        // Name of the unit that the user wants to connect to at startup
+    bool btPairOnStartup = false;       // Goes true when user initiates a pair. Work around for core discover bug
+    // See issue: https://github.com/espressif/arduino-esp32/issues/8448
+    char btPin[5] = "1234";         // Default Pin for older Bluetooth devices is 1234.
+    uint8_t btReadTaskCore = 1;     // Core where task should run, 0=core, 1=Arduino
+    uint8_t btReadTaskPriority = 1; // Read from BT SPP and write to serialTransmitBuffer. 3 = highest, 0 = lowest
+    uint16_t btRxSize = 1024 * 10;    // Receive buffer size. Original library is 320 bytes
+    uint16_t btTimeout = 250;        // Default, ms
+    uint16_t btTxSize = 1024 * 10;     // Original library is 32 bytes
+    uint8_t btType = BLUETOOTH_RADIO_DEFAULT;
+    uint8_t btWriteTaskCore = 1;     // Core where task should run, 0=core, 1=Arduino
+    uint8_t btWriteTaskPriority = 1; // Read from serialReceiveBuffer and write to SPP. 3 = highest, 0 = lowest
+
+    // Serial settings - 'S'
+    bool flowControl = false; // Enable the use of CTS/RTS flow control signals
+    bool invertCts = false;   // Invert the input of CTS
+    bool invertRts = false;   // Invert the output of RTS
+    uint16_t serialPartialFrameTimeoutMs = 0; // Send a partial frame after this many ms without new serial data
+                                              // (0 = at once; Robert's decision 2026-12-22, how v1.x behaved)
+    uint8_t rtsStartSendingPercent =
+        25; // Percent of serialReceiveBuffer that is free when RTS is asserted. Default of 25% of serialReceiveBuffer.
+    uint32_t serialReceiveBufferSize =
+        1024 * 500; // Buffer size to receive serial data from the serial port, to be sent over Bluetooth.
+    uint16_t rtsStopSendingPercent =
+        5; // Percent of serialReceiveBuffer that is free when RTS is deasserted. Default of 5% of serialReceiveBuffer.
+    int baudRate = 115200; // Also known as SerialSpeed
+    uint32_t serialTransmitBufferSize =
+        1024 * 500; // Buffer size to receive bytes from Bluetooth waiting to be printed out UART.
+
+    uint32_t uartReceiveBufferSize = 1024 * 500; // Buffer size to receive bytes from hardware interrupt.
+    uint16_t serialRxFullThreshold = 50; // RX FIFO full interrupt. Max of ~128. See serialStart().
+    int16_t serialTimeout = 1;           // In ms - used during SerialGNSS.begin. Number of ms to pass of no data before
+                                         // hardware serial reports data available.
+
+    uint8_t serialReadTaskPriority = 1;  // Read from UART and write to serialReceiveBuffer. 3 = highest, 0 = lowest
+    uint8_t serialReadTaskCore = 1;      // Core where task should run, 0=core, 1=Arduino
+    uint8_t serialWriteTaskPriority = 1; // Read from serialTransmitBuffer and write to UART. 3 = highest, 0 = lowest
+    uint8_t serialWriteTaskCore = 1;     // Core where task should run, 0=core, 1=Arduino
+
+    // System settings - 'Y'
+    uint8_t escapeCharacter = '$';      // The character sought to enter command mode
+    uint8_t maxEscapeCharacters = 3;    // The number of escape characters required to enter command mode
+    uint8_t ledStyle = LEDS_CLASSIC;    // Controls the behavior of the Status and Connect LEDs
+    uint16_t maxCommandTime_ms = 60000; // After this time, command mode cannot be entered
+    uint16_t minEscapeTime_ms = 2000;   // Serial traffic must stop this amount before an escape char is recognized
+    uint16_t psramThreshold = 1000;     // Use PSRAM for memory requests larger than this number of bytes
+    char wifiSsid[50] = "";             // For firmware update over WiFi
+    char wifiPassword[50] = "";
+
+
+    bool debugSerial = false;
+    bool debugBluetooth = false;
+    bool enableHeapReport = false;
+
+    // Added in esp32bt-bridge v2.0 (settings layout 2)
+    uint8_t btPairingMode = BT_PAIRING_JUST_WORKS; // See BT_PAIRING_*
+
+    // Pin overrides (generic boards). PIN_SETTING_DEFAULT = board default, PIN_SETTING_NONE = not used
+    uint8_t uartTxPin = PIN_SETTING_DEFAULT;
+    uint8_t uartRxPin = PIN_SETTING_DEFAULT;
+    uint8_t ctsPin = PIN_SETTING_DEFAULT;
+    uint8_t rtsPin = PIN_SETTING_DEFAULT;
+    uint8_t statusLedPin = PIN_SETTING_DEFAULT;
+    uint8_t connectLedPin = PIN_SETTING_DEFAULT;
+    uint8_t rgbLedPin = PIN_SETTING_DEFAULT;
+    uint8_t pairButtonPin = PIN_SETTING_DEFAULT;
+
+    // Layout 3: AT-BleStack added; bleWriteTimeoutMs (layout 2, in-house BLE class only) removed
+    uint8_t bleStack = BLE_STACK_DEFAULT; // AT-BleStack: BLE host for BLE-only mode, see BleStackConfig.h
+    uint8_t settingsLayout = 3;          // Layout number. Layouts are told apart by stored length, so every layout
+    uint8_t reserved[3] = {0, 0, 0};     // must have its own size (layout 2 is 292 bytes; host tests check this)
 
     uint16_t length = 0; // Used to detect if settings stuct has changed between firmware versions
 } Settings;

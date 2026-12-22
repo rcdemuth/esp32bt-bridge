@@ -26,6 +26,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      - name: Python tools for the certificate test
+        run: python3 -m pip install --quiet certifi cryptography
       - name: Run host tests
         run: ./build.sh test
 
@@ -35,7 +37,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [bluesmirf-v2, esp32-devkit, esp32s3-devkit, esp32c3-devkit, esp32c6-devkit, tools]
+        target: [bluesmirf-v2, esp32-devkit, esp32s3-devkit, esp32c3-devkit, esp32c6-devkit,
+                 esp32-devkit-nimble, esp32s3-devkit-nimble, esp32c3-devkit-nimble, esp32c6-devkit-nimble, tools]
     steps:
       - uses: actions/checkout@v7
 

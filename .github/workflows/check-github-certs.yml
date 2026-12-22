@@ -1,0 +1,85 @@
+name: Check GitHub certificates
+
+# Weekly check that the hosts the firmware updater talks to (github.com and the release-asset host it redirects to)
+# still chain to the root CAs pinned in Firmware/BlueSMiRF-v2/certs/github-roots.pem.
+#   No change: one log line, nothing else.
+#   Change: update the PEM and host list, regenerate the firmware header, build every firmware target here, then
+#   update main through a pull request (merged once the builds in this job passed) and open an issue saying devices
+#   need a new release to get the new pins. This workflow never publishes a release.
+# Pushes and pull requests made with GITHUB_TOKEN do not start other workflows, so the builds run in this job.
+
+on:
+  schedule:
+    - cron: "17 6 * * 1" # Mondays 06:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: check-github-certs
+  cancel-in-progress: false
+
+env:
+  ESP32_CORE_VERSION: "3.0.7" # Keep in sync with build.sh
+
+jobs:
+  check:
+    name: Check update host root CAs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Python tools
+        run: python3 -m pip install --quiet certifi cryptography
+
+      - name: Check roots
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 tools/check_github_certs.py --summary "$RUNNER_TEMP/cert-summary.md"
+
+      - name: Cache ESP32 core and libraries
+        if: steps.check.outputs.changed == 'true'
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.arduino15
+            ~/Arduino/libraries
+          key: arduino-esp32-${{ env.ESP32_CORE_VERSION }}-${{ hashFiles('build.sh') }}
+
+      - name: Setup Arduino CLI
+        if: steps.check.outputs.changed == 'true'
+        uses: arduino/setup-arduino-cli@v2
+        with:
+          version: "1.6.1"
+
+      - name: Host tests and every firmware target
+        if: steps.check.outputs.changed == 'true'
+        run: |
+          ./build.sh test
+          ./build.sh boards tools
+
+      - name: Pull request, merge, issue
+        if: steps.check.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          branch="certs/update-$(date -u +%Y%m%d-%H%M)"
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git checkout -b "$branch"
+          git add Firmware/BlueSMiRF-v2/certs Firmware/BlueSMiRF-v2/src/Ota/GithubRoots.h
+          git commit -m "Update pinned GitHub root CAs (weekly certificate check)"
+          git push origin "$branch"
+          pr_url=$(gh pr create --base main --head "$branch" \
+            --title "Update pinned GitHub root CAs" \
+            --body-file "$RUNNER_TEMP/cert-summary.md")
+          # Every firmware target and the host tests were built in this job with these changes
+          gh pr merge "$pr_url" --merge --delete-branch
+          gh issue create --title "GitHub changed certificate authority: new firmware release needed" \
+            --body "$(cat "$RUNNER_TEMP/cert-summary.md")
+
+          Pins updated on main by $pr_url. Make a release (tag vX.Y) so devices get the new pins with ATU."

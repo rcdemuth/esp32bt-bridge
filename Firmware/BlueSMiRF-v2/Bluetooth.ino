@@ -24,7 +24,7 @@ static volatile BTState bluetoothState = BT_OFF;
 #if BRIDGE_HAS_CLASSIC_BT
 BTClassicSerial *bluetoothSerialSpp = nullptr;
 #endif
-BTLESerial *bluetoothSerialBle = nullptr;
+BTBleInterface *bluetoothSerialBle = nullptr; // BTLESerial (Bluedroid) or BTNimbleSerial (NimBLE)
 
 volatile bool btLinkEvent = false;           // Set by SPP/BLE callbacks, handled by bluetoothUpdate()
 volatile bool btBusy = false;                // Stack is being restarted (connect/discover); skip state polling
@@ -32,7 +32,8 @@ bool btSppMaster = false;                    // SPP link was opened by us to a p
 uint32_t btLastReconnectAttempt_ms = 0;      // Paired unit reconnect pacing
 volatile bool btPairingConfirmPending = false; // BT_PAIRING_CONFIRM_BUTTON: a host is waiting for the PAIR button
 volatile uint32_t btPairingConfirmStart_ms = 0;
-uint32_t bleDroppedBytes = 0;                // Dual mode: bytes a slow BLE client could not take in time
+uint8_t bleActiveStack = BLE_STACK_DEFAULT;  // BLE host stack running this boot (BLE_STACK_*)
+uint32_t bleDroppedBytes = 0;                // Bytes the BLE library did not accept (no client ready / buffer full)
 const uint32_t btPairingConfirmTimeout_ms = 30000;
 const uint32_t btReconnectInterval_ms = 5000;
 #endif // COMPILE_BT
@@ -78,8 +79,13 @@ uint8_t bluetoothEffectiveType()
     if ((type == BLUETOOTH_RADIO_SPP) || (type == BLUETOOTH_RADIO_SPP_AND_BLE))
     {
         if (settings.debugBluetooth == true)
-            systemPrintf("Classic Bluetooth (SPP) does not exist on the %s. Using BLE.\r\n",
-                         bridge::chipName(board.chip));
+        {
+            if (bridge::chipHasClassicBluetooth(board.chip))
+                systemPrintln("This NimBLE firmware image has no Classic Bluetooth (SPP). Using BLE.");
+            else
+                systemPrintf("Classic Bluetooth (SPP) does not exist on the %s. Using BLE.\r\n",
+                             bridge::chipName(board.chip));
+        }
         type = BLUETOOTH_RADIO_BLE;
     }
 #endif
@@ -89,6 +95,18 @@ uint8_t bluetoothEffectiveType()
         type = BLUETOOTH_RADIO_SPP; // Bridge-to-bridge pairing is Classic only
 
     return type;
+}
+
+// BLE host stack for this boot: NimBLE only for BLE-only mode with AT-BleStack=1 (or in NimBLE-only images).
+// SPP and SPP+BLE always run on Bluedroid.
+uint8_t bluetoothEffectiveBleStack(uint8_t radioType)
+{
+    uint8_t stack = bridge::bleStackFor(radioType, settings.bleStack, BRIDGE_HAS_BLUEDROID, BRIDGE_HAS_NIMBLE);
+    if ((stack != settings.bleStack) && BRIDGE_HAS_BLUEDROID && BRIDGE_HAS_NIMBLE &&
+        (radioType != BLUETOOTH_RADIO_OFF) && (settings.debugBluetooth == true))
+        systemPrintf("AT-BleStack=1 (NimBLE) applies to BLE-only mode. %s runs on Bluedroid.\r\n",
+                     bluetoothTypeName(radioType));
+    return stack;
 }
 
 // Without PSRAM, keep the Bluetooth buffers small enough for internal RAM
@@ -133,7 +151,20 @@ void bluetoothBegin()
         bluetoothSerialSpp = new BTClassicSerial();
 #endif
     if (btUsesBle() && (bluetoothSerialBle == nullptr))
-        bluetoothSerialBle = new BTLESerial();
+    {
+        bleActiveStack = bluetoothEffectiveBleStack(btActiveType);
+#if BRIDGE_HAS_NIMBLE
+        if (bleActiveStack == BLE_STACK_NIMBLE)
+            bluetoothSerialBle = new BTNimbleSerial();
+#endif
+#if BRIDGE_HAS_BLUEDROID
+        if (bluetoothSerialBle == nullptr)
+        {
+            bleActiveStack = BLE_STACK_BLUEDROID;
+            bluetoothSerialBle = new BTLESerial();
+        }
+#endif
+    }
 
     if (strlen(settings.btNickname) == 0)
     {
@@ -428,8 +459,7 @@ void bluetoothStartRadio(char *castName)
 
         if (btUsesBle())
         {
-            bluetoothSerialBle->setWriteTimeout(settings.bleWriteTimeoutMs);
-            bluetoothSerialBle->setConnectCallback(bleConnectCallback);
+            bluetoothSerialBle->setLinkCallback(bleConnectCallback);
             response &= bluetoothSerialBle->begin(castName, false, false, bluetoothBufferSize(settings.btRxSize, 4096),
                                                   bluetoothBufferSize(settings.btTxSize, 8192));
         }
@@ -747,7 +777,10 @@ void bluetoothDisconnectAll()
 {
 #ifdef COMPILE_BT
     if (bluetoothBleConnected())
-        bluetoothSerialBle->flush(); // Deliver the "OK" (waits at most 1 s)
+    {
+        bluetoothSerialBle->flush(); // Hand the "OK" to the library
+        delay(100);                  // BleBufferedSerial sends one queued packet per 20 ms
+    }
 #if BRIDGE_HAS_CLASSIC_BT
     if (bluetoothSppConnected())
         bluetoothSerialSpp->disconnect();
@@ -873,9 +906,12 @@ bool bluetoothDataAvailable()
 }
 
 // Write data to the Bluetooth device
-// Single transport: every byte is delivered while the link is up (the call waits for the radio, which backs up
-// the serial buffers and, with flow control, RTS). Dual: SPP gets every byte; a BLE client that cannot keep up within
-// bleWriteTimeoutMs loses the excess (counted in bleDroppedBytes) so it cannot stall the SPP client.
+// SPP: every byte is delivered while the link is up (the call waits for the radio, which backs up the serial
+// buffers and, with flow control, RTS).
+// BLE on Bluedroid (ESP32_BleSerial BleBufferedSerial): one write per frame; the library queues or drops by its own
+// rules (docs/BLUETOOTH.md). BLE on NimBLE (BLE Serial - NUS): the library's write waits for buffer space, so the
+// frame is retried while the client stays subscribed (backpressure). Bytes a BLE library did not take are counted in
+// bleDroppedBytes (ATI).
 int bluetoothWrite(const uint8_t *buffer, int length)
 {
 #ifdef COMPILE_BT
@@ -886,29 +922,42 @@ int bluetoothWrite(const uint8_t *buffer, int length)
     bool sppLinked = bluetoothSppConnected();
     bool bleLinked = bluetoothBleConnected();
 
-    if (sppLinked && bleLinked)
-    {
-        // Both clients: SPP sets the pace. BLE takes what fits in its buffer right now; if it falls behind by more
-        // than its TX buffer (btTxSize), the excess is dropped for BLE only (bleDroppedBytes, shown by ATI).
-        int written = 0;
-#if BRIDGE_HAS_CLASSIC_BT
-        written = bluetoothWriteAll(bluetoothSerialSpp, buffer, length);
-#endif
-        int bleWritten = bluetoothSerialBle->BleNusSerial::write(buffer, length, 0);
-        if (bleWritten < length)
-            bleDroppedBytes += length - bleWritten;
-        return (written > bleWritten) ? written : bleWritten;
-    }
-
+    int written = 0;
 #if BRIDGE_HAS_CLASSIC_BT
     if (sppLinked)
-        return bluetoothWriteAll(bluetoothSerialSpp, buffer, length);
+        written = bluetoothWriteAll(bluetoothSerialSpp, buffer, length); // SPP sets the pace in SPP+BLE mode
 #endif
     if (bleLinked)
-        return bluetoothWriteAll(bluetoothSerialBle, buffer, length);
+    {
+        int bleWritten = bluetoothBleWrite(buffer, length);
+        if (bleWritten < length)
+            bleDroppedBytes += length - bleWritten;
+        if (bleWritten > written)
+            written = bleWritten;
+    }
+    return written;
 #endif // COMPILE_BT
     return 0;
 }
+
+#ifdef COMPILE_BT
+// Hand one frame to the BLE library (see bluetoothWrite)
+int bluetoothBleWrite(const uint8_t *buffer, int length)
+{
+    if (bleActiveStack != BLE_STACK_NIMBLE)
+        return bluetoothSerialBle->write(buffer, length);
+
+    int sent = 0;
+    while ((sent < length) && bluetoothSerialBle->readyForData())
+    {
+        size_t accepted = bluetoothSerialBle->write(&buffer[sent], length - sent);
+        if (accepted == 0)
+            vTaskDelay(1); // Library buffer full after its write timeout: retry while the client is subscribed
+        sent += accepted;
+    }
+    return sent;
+}
+#endif
 
 #ifdef COMPILE_BT
 // Keep writing until everything is queued or the link drops
@@ -971,15 +1020,14 @@ void bluetoothPrintStatus()
                      (settings.btPairingMode == BT_PAIRING_CONFIRM_BUTTON) ? "confirm with PAIR button"
                                                                            : "Just Works + PIN");
 #endif
+#if BRIDGE_HAS_BLUEDROID && BRIDGE_HAS_NIMBLE
+    if ((settings.bleStack == BLE_STACK_NIMBLE) && (bleActiveStack != BLE_STACK_NIMBLE))
+        systemPrintln("  AT-BleStack=1 (NimBLE) is ignored: NimBLE runs only in BLE-only mode (AT-BluetoothType=1)");
+#endif
     if (btUsesBle() && (bluetoothSerialBle != nullptr))
     {
-        BTLESerial *ble = bluetoothSerialBle;
-        systemPrintf("  BLE: %s%s  MTU: %d  TX queued: %d\r\n", ble->connected() ? "connected" : "not connected",
-                     ble->subscribed() ? ", subscribed" : "", ble->mtu(), ble->txBuffered());
-        systemPrintf("  BLE bytes sent: %lu  received: %lu  RX overruns: %lu  TX dropped: %lu  retries: %lu\r\n",
-                     (unsigned long)ble->bytesSent, (unsigned long)ble->bytesReceived,
-                     (unsigned long)ble->rxOverrunBytes, (unsigned long)(ble->txDroppedBytes + bleDroppedBytes),
-                     (unsigned long)ble->notifyRetries);
+        bluetoothSerialBle->printStatus();
+        systemPrintf("  BLE bytes not accepted by the library: %lu\r\n", (unsigned long)bleDroppedBytes);
     }
 #endif
 }

@@ -36,6 +36,7 @@
   * "RX Full" message goes to log_e instead of Serial.printf (Serial is the bridged UART).
   * setServerSecurity(): SPP server security mask (RTK Everywhere hard-codes ESP_SPP_SEC_NONE).
   * deleteAllBondedDevices(): initialize dev_num before esp_bt_gap_get_bond_device_list().
+  * Not compiled in NimBLE-only images (BRIDGE_BLE_STACKS == 2).
 */
 
 #include "freertos/FreeRTOS.h"
@@ -46,7 +47,7 @@
 #include <cstdlib>
 #include <cstring>
 
-#if defined(CONFIG_BT_ENABLED) && defined(CONFIG_BLUEDROID_ENABLED) && defined(CONFIG_BT_CLASSIC_ENABLED)
+#if defined(CONFIG_BT_ENABLED) && defined(CONFIG_BLUEDROID_ENABLED) && defined(CONFIG_BT_CLASSIC_ENABLED) && !(defined(BRIDGE_BLE_STACKS) && (BRIDGE_BLE_STACKS == 2))
 
 #ifdef ARDUINO_ARCH_ESP32
 #include "esp32-hal-log.h"

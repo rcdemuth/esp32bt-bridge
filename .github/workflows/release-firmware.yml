@@ -77,7 +77,10 @@ jobs:
             board="$(basename "$dir")"
             [[ -f "$dir/esp32bt-bridge_${board}_${ver}.bin" ]] || continue
             cp "$dir/esp32bt-bridge_${board}_${ver}.bin" "$dir/esp32bt-bridge_${board}_${ver}_FULL.bin" release/
-            images+=("${board}=release/esp32bt-bridge_${board}_${ver}.bin")
+            # BLE stacks in this image (Bluedroid, NimBLE, Bluedroid+NimBLE) from build.sh's size report. The manifest
+            # tool refuses a -nimble id with Bluedroid or a plain id without it, so no unit can switch stacks by update.
+            stack=$(sed -n 's/^ble_stacks=//p' "$dir/size.txt")
+            images+=("${board}@${stack}=release/esp32bt-bridge_${board}_${ver}.bin")
           done
           python3 tools/make_ota_manifest.py --repo "${{ github.repository }}" --tag "$TAG" \
             --out release/esp32bt-bridge-ota.json "${images[@]}"
@@ -101,7 +104,12 @@ jobs:
             [[ "${{ github.event.inputs.prerelease }}" == "true" ]] && flags+=(--prerelease)
           fi
           if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "Release $TAG exists: replacing its assets"
+            draft=$(gh release view "$TAG" --json isDraft -q .isDraft)
+            echo "Release $TAG exists (draft: $draft): replacing its assets"
+            if [[ "$draft" == "true" ]]; then
+              # Still a draft: point it at the commit these assets were built from. Draft state is left as is.
+              gh release edit "$TAG" --target "${GITHUB_SHA}"
+            fi
             gh release upload "$TAG" release/* --clobber
           else
             gh release create "$TAG" "${flags[@]}" release/*

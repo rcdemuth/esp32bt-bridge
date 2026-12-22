@@ -11,11 +11,16 @@
        "URL": "https://github.com/<owner>/<repo>/releases/download/v2.0/esp32bt-bridge_bluesmirf-v2_v2.0.bin",
        "SHA256": "<64 hex>", "Size": 1234567}, ...]}
 
-  The first entry whose Board matches (or has no Board) is used. When SHA256 is present, the image is hashed while
-  it is written and only marked bootable if the hash matches.
+  The first entry whose Board matches the update id (or has no Board), and whose Stack matches the BLE stacks of the
+  running image (or has no Stack), is used. NimBLE-only images use the update id "<board>-nimble", so an update
+  never swaps the BLE stack an image was built with. When SHA256 is present, the image is hashed while it is written
+  and only marked bootable if the hash matches.
 
-  TLS: certificates are not validated (setInsecure), as with the previous SparkFun updater. The SHA-256 check
-  catches corrupted downloads but not a man-in-the-middle that also rewrites the manifest. See docs/TESTING.md.
+  TLS: every connection (github.com and the release-asset host it redirects to) must chain to one of the root CAs
+  pinned in certs/github-roots.pem (compiled in as GithubRoots.h). If the check fails nothing is installed. Units in
+  the field only get new pins by updating; if GitHub changes certificate authority before a unit updates, that unit
+  needs one USB flash. The weekly workflow .github/workflows/check-github-certs.yml watches for such changes.
+  The SHA-256 check in the manifest stays on top of TLS.
 */
 
 #pragma once
@@ -28,6 +33,15 @@
 #include <mbedtls/sha256.h>
 
 #include "../BridgeCore/Version.h"
+#include "GithubRoots.h" // GITHUB_ROOTS_PEM, generated from certs/github-roots.pem
+
+// Roots the updater trusts. -DOTA_TLS_SELFTEST builds trust only roots no GitHub host uses, so every update must
+// fail with OTA_TLS_FAILED (hardware test of the failure path, docs/TESTING.md step 10).
+#ifdef OTA_TLS_SELFTEST
+#define OTA_ROOT_CAS GITHUB_ROOTS_UNUSED_PEM
+#else
+#define OTA_ROOT_CAS GITHUB_ROOTS_PEM
+#endif
 
 namespace ota
 {
@@ -43,6 +57,7 @@ enum Result
     OTA_SIZE_MISMATCH,
     OTA_HASH_MISMATCH,
     OTA_BAD_MANIFEST,
+    OTA_TLS_FAILED,
 };
 
 inline const char *resultText(Result result)
@@ -67,6 +82,9 @@ inline const char *resultText(Result result)
         return "SHA-256 does not match the manifest, update discarded";
     case OTA_BAD_MANIFEST:
         return "Manifest entry has a malformed SHA256 value";
+    case OTA_TLS_FAILED:
+        return "TLS certificate check failed: the server does not chain to a pinned GitHub root CA. Nothing was "
+               "installed. Update over USB (docs/TESTING.md) or wait for a release with new certificates";
     }
     return "Unknown";
 }
@@ -92,11 +110,28 @@ inline void prepareHttp(HTTPClient &http)
     http.setUserAgent("esp32bt-bridge");
 }
 
-// Download the manifest and pick the entry for boardId
-inline Result fetchManifest(const char *manifestUrl, const char *boardId, Release &release, int &httpCode)
+// True if the last connection failed in the TLS layer (certificate not trusted, handshake error).
+// lastError() holds the socket number after a good connect and -1 for a plain socket/DNS failure; mbedTLS errors
+// are -0x1000 and below (X509 certificate verify failed = -0x2700).
+inline bool tlsFailed(WiFiClientSecure &client)
+{
+    char text[96];
+    int error = client.lastError(text, sizeof(text));
+    if (error <= -0x1000)
+    {
+        log_e("TLS error -0x%04X: %s", -error, text);
+        return true;
+    }
+    return false;
+}
+
+// Download the manifest and pick the entry for boardId (update id) and imageStack ("Bluedroid", "NimBLE",
+// "Bluedroid+NimBLE")
+inline Result fetchManifest(const char *manifestUrl, const char *boardId, const char *imageStack, Release &release,
+                            int &httpCode)
 {
     WiFiClientSecure client;
-    client.setInsecure();
+    client.setCACert(OTA_ROOT_CAS); // All pinned roots; the same client serves every redirect hop
     HTTPClient http;
     prepareHttp(http);
     if (!http.begin(client, manifestUrl))
@@ -108,7 +143,7 @@ inline Result fetchManifest(const char *manifestUrl, const char *boardId, Releas
     if (httpCode != HTTP_CODE_OK)
     {
         http.end();
-        return OTA_HTTP_FAILED;
+        return tlsFailed(client) ? OTA_TLS_FAILED : OTA_HTTP_FAILED;
     }
     String payload = http.getString();
     http.end();
@@ -122,6 +157,9 @@ inline Result fetchManifest(const char *manifestUrl, const char *boardId, Releas
         const char *board = config["Board"] | "";
         if ((strlen(board) > 0) && (strcmp(board, boardId) != 0))
             continue;
+        const char *stack = config["Stack"] | "";
+        if ((strlen(stack) > 0) && (strcmp(stack, imageStack) != 0))
+            continue; // Built with other BLE stacks: never install it over this image
         const char *url = config["URL"] | "";
         if (strlen(url) == 0)
             continue;
@@ -141,7 +179,7 @@ inline Result fetchManifest(const char *manifestUrl, const char *boardId, Releas
 inline Result install(const Release &release, ProgressCallback progress, int &httpCode)
 {
     WiFiClientSecure client;
-    client.setInsecure();
+    client.setCACert(OTA_ROOT_CAS); // All pinned roots; the same client serves every redirect hop
     HTTPClient http;
     prepareHttp(http);
     if (!http.begin(client, release.url))
@@ -153,7 +191,7 @@ inline Result install(const Release &release, ProgressCallback progress, int &ht
     if (httpCode != HTTP_CODE_OK)
     {
         http.end();
-        return OTA_HTTP_FAILED;
+        return tlsFailed(client) ? OTA_TLS_FAILED : OTA_HTTP_FAILED;
     }
 
     int totalLength = http.getSize(); // -1 if the server did not send Content-Length

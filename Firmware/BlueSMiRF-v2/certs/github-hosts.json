@@ -1,0 +1,18 @@
+{
+  "comment": "Root CA each GitHub host used by the firmware updater chains to, as seen by tools/check_github_certs.py. backup_roots are pinned in github-roots.pem without a host using them today; they are kept so a unit keeps updating if GitHub moves to one of them. Edited by the weekly check (.github/workflows/check-github-certs.yml). selftest_roots: pinned roots that no current GitHub chain passes through (not E46: github.com's chain contains a cross-signed E46), used by -DOTA_TLS_SELFTEST test builds.",
+  "hosts": {
+    "github.com": "USERTrust ECC Certification Authority",
+    "objects.githubusercontent.com": "ISRG Root X1",
+    "release-assets.githubusercontent.com": "ISRG Root X1"
+  },
+  "backup_roots": [
+    "Sectigo Public Server Authentication Root E46",
+    "Sectigo Public Server Authentication Root R46",
+    "USERTrust RSA Certification Authority",
+    "ISRG Root X2"
+  ],
+  "selftest_roots": [
+    "USERTrust RSA Certification Authority",
+    "ISRG Root X2"
+  ]
+}

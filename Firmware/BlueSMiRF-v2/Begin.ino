@@ -113,6 +113,11 @@ void printSystemInfo()
     systemPrintf("Board: %s (%s), chip %s, %s, PSRAM %d KB, flash %d MB\r\n", board.name, board.id,
                  bridge::chipName(board.chip), BRIDGE_HAS_CLASSIC_BT ? "Classic BT + BLE" : "BLE only",
                  (int)(ESP.getPsramSize() / 1024), (int)(ESP.getFlashChipSize() / (1024 * 1024)));
+    systemPrintf("Image: BLE stacks %s, update id %s\r\n",
+                 (BRIDGE_HAS_BLUEDROID && BRIDGE_HAS_NIMBLE) ? "Bluedroid + NimBLE (AT-BleStack)"
+                 : BRIDGE_HAS_NIMBLE                         ? "NimBLE only"
+                                                             : "Bluedroid only",
+                 otaBoardId());
 
     bluetoothPrintStatus();
 

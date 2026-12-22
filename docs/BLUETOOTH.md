@@ -1,132 +1,169 @@
 # Bluetooth stack
 
-This page explains what the Bluetooth stack was before this change, what it is now, and why each piece was chosen.
-Sources and versions of every part are in [UPSTREAMS.md](UPSTREAMS.md). Pins are in [BOARDS.md](BOARDS.md).
-How to check it on hardware is in [TESTING.md](TESTING.md).
+What the Bluetooth stack was before this fork's work, what it is now, and why each piece was chosen.
+Sources and versions of every part: [UPSTREAMS.md](UPSTREAMS.md). Pins: [BOARDS.md](BOARDS.md).
+How to check it on hardware: [TESTING.md](TESTING.md).
 
-Nothing on this page has been verified on hardware yet. Every target compiles in CI and the host tests pass. The
-throughput figures below are arithmetic bounds from protocol parameters, not measurements.
+**Project rule (Robert, 2026-12-22): no in-house BLE library.** BLE comes from existing, maintained libraries used as
+normal pinned dependencies (installed by `build.sh`, never copied into `src/` or edited). This repository only adapts
+them to the bridge (`bluetoothSelect.h`, `bluetoothNimble.cpp`). Earlier in-house BLE code is kept on experimental
+branches, see [the end of this page](#experimental-branches).
+
+Nothing on this page has been verified on hardware yet. Every target compiles in CI and the host tests pass.
+Throughput figures are arithmetic from protocol and library parameters, not measurements.
 
 ## Summary
 
-| | Before (main @ 8fb0a49) | Now |
+| | SparkFun BlueSMiRF-v2 v1.1 (this repo before PR #4) | Now |
 |---|---|---|
-| ESP32 Arduino core | 2.0.11 (failed on 3.x: 18 errors) | **3.0.7** (ESP-IDF 5.1), the core SparkFun RTK Everywhere v3.5 builds with |
-| Classic SPP | SparkFun's BlueSMiRF copy of BluetoothSerial (core 2.0.x era, 1,215 lines) | **RTK Everywhere v3.5 copy** of BluetoothSerial (core 3.0.7 based) + 4 small patches |
-| BLE | ESP32_BleSerial 1.0.4 (release) or 2.x/3.x after the partial port in a6f42ec | **BleNusSerial** (this repo): Nordic UART Service on the core BLE library |
+| ESP32 Arduino core | 2.0.11 (failed on 3.x) | **3.0.7** (ESP-IDF 5.1), the core SparkFun RTK Everywhere v3.5 builds with |
+| Classic SPP | SparkFun's BlueSMiRF copy of BluetoothSerial (core 2.0.x era) | **RTK Everywhere v3.5 copy** of BluetoothSerial (core 3.0.7 based) + small patches |
+| BLE (default, Bluedroid) | ESP32_BleSerial 1.0.4 `BleSerial` | **ESP32_BleSerial 3.0.1 `BleBufferedSerial`**, wired as RTK Everywhere v3.5 does |
+| BLE (optional, NimBLE) | none | **BLE Serial - NUS 2.2.0** (uutzinger) on **NimBLE-Arduino 2.6.1**, BLE-only mode |
 | Radio modes | SPP **or** BLE (`AT-BluetoothType` 0/1) | SPP, BLE, off, **SPP + BLE at once** (0/1/2/3) |
-| BLE connect/disconnect | Callbacks commented out; polled `connected()` every 100 ms | Callbacks from the stack + 100 ms reconciliation |
-| BLE disconnect | No-op (line commented out) | Works (`ATH`, mode changes) |
-| BLE LED | ESP32_BleSerial 2.0.1's `begin(name)` drove GPIO13 (the BlueSMiRF CONNECT LED) | Library never touches GPIOs |
-| BLE MTU | Not set; ESP32_BleSerial sends nothing below MTU 50 | Local MTU 517; works from MTU 23 up |
-| BLE flow control | ESP32_BleSerial BleBufferedSerial drops packets when its 10-packet queue is full | Writer waits for buffer space (backpressure to the UART and RTS) |
-| Boards | BlueSMiRF only, pins hard-coded in `Begin.ino` | Board table: BlueSMiRF v2, ESP32 DevKit, ESP32-S3, ESP32-C3, ESP32-C6 |
-| Firmware updates | `raw.githubusercontent.com/sparkfun/SparkFun_BlueSMiRF-v2_Binaries` | GitHub Releases of **rcdemuth/esp32bt-bridge**, per-board image, SHA-256 checked |
+| BLE LED | ESP32_BleSerial 2.0.1's `begin(name)` drove GPIO13 (the BlueSMiRF CONNECT LED) | `led_pin` -1 (as RTK Everywhere since v2.1) |
+| BLE disconnect | No-op | Works (`ATH`), through the libraries' public API |
+| Boards | BlueSMiRF only | Board table: BlueSMiRF v2, ESP32 DevKit, ESP32-S3, -C3, -C6 (+ NimBLE images) |
+| Firmware updates | `raw.githubusercontent.com/sparkfun/...` without certificate checks | GitHub Releases of **rcdemuth/esp32bt-bridge**, pinned root CAs, per-board and per-stack image, SHA-256 checked |
 
 ## The old stack
 
-The SparkFun BlueSMiRF-v2 firmware (v1.1, last firmware change upstream 2026-09-22) was written for core 2.0.x. It
-carried its own copy of the core's `BluetoothSerial` so it could size the SPP RX/TX queues at runtime and add connect
-timeouts, and used ESP32_BleSerial 1.0.4 for BLE, one radio type at a time. SparkFun never moved it to core 3.x.
-
-Commit a6f42ec (2026-10-18) started porting the BLE handling from RTK Everywhere v2.x: the ESP32_BleSerial v2 callback
-removal, a polled `bluetoothUpdate()`, and SPP-only PIN setup. That part is kept (the polled reconciliation still exists
-in `bluetoothUpdate()`), but the rest was not ported: the core 3.x BluetoothSerial, SPP + BLE dual mode, the BLE LED
-fix, SDP and BleBufferedSerial. The main firmware did not build on core 3.x.
+The SparkFun BlueSMiRF-v2 firmware (v1.1, last firmware change upstream 2026-09-22) was written for core 2.0.x with
+its own copy of the core's `BluetoothSerial` (runtime SPP queue sizes, connect timeouts) and ESP32_BleSerial for BLE,
+one radio type at a time. SparkFun never moved it to core 3.x. Commit a6f42ec (2026-10-18) started porting the BLE
+handling from RTK Everywhere v2.x (polled `bluetoothUpdate()`, SPP-only PIN setup); that part is kept.
 
 ## The new stack
 
 ```
              UART (Serial0)                         Bluetooth
-  host  <-->  serialReadTask  -> serialReceiveBuffer -> btWriteTask -> bluetoothWrite() --+--> SPP (BluetoothSerial)
-              serialWriteTask <- serialTransmitBuffer <- btReadTask <- bluetoothRead()  <-+--> BLE (BleNusSerial)
+  host  <-->  serialReadTask  -> serialReceiveBuffer -> btWriteTask -> bluetoothWrite() --+--> SPP: BluetoothSerial (RTKE copy)
+              serialWriteTask <- serialTransmitBuffer <- btReadTask <- bluetoothRead()  <-+--> BLE: BleBufferedSerial (Bluedroid)
+                                                                                           |    or BLE Serial - NUS (NimBLE)
 ```
 
 The bridge tasks, buffers, escape sequences and AT command interface are the BlueSMiRF ones. Only the transports
-under `bluetoothRead()` / `bluetoothWrite()` and the radio state machine (`Bluetooth.ino`) changed.
+below `bluetoothRead()` / `bluetoothWrite()` and the radio state machine (`Bluetooth.ino`) changed.
 
 ### ESP32 Arduino core 3.0.7
 
-RTK Everywhere v3.5 (released 2026-12-07, the latest release) builds with core 3.0.7 (`CORE_VERSION: 3.0.7` in its
-`compile-rtk-everywhere.yml`). Its BluetoothSerial copy is that core's library plus SparkFun's changes, so using the same
-core keeps the copy in sync with the Bluedroid binaries it links against. Newer cores exist (4.0.0 is out), but moving
-past 3.0.x changes ESP-IDF (5.3+), the Bluetooth host configuration and the BLE library, and RTK Everywhere has not done
-that port yet. That is a separate step for later.
+RTK Everywhere v3.5 (released 2026-12-07, its latest release) builds with core 3.0.7. Its BluetoothSerial copy matches
+that core's Bluedroid binaries. Newer cores exist (4.0.0), but they change ESP-IDF and the BLE library; that is a
+separate step after RTK Everywhere makes it.
 
 ### Classic Bluetooth (SPP): RTK Everywhere's BluetoothSerial
 
-`src/BluetoothSerial/` is RTK Everywhere v3.5's copy, which differs from the core 3.0.7 library by:
-runtime RX/TX queue sizes, queue storage in PSRAM (`rtkMalloc`), ACL connection tracking, and `memrelease(mode)`.
-This repo adds four patches, all marked `esp32bt-bridge` in the file header:
+`src/BluetoothSerial/` is RTK Everywhere v3.5's copy (core 3.0.7's library plus SparkFun's runtime queue sizes, PSRAM
+queues, ACL tracking, `memrelease(mode)`). Patches, all marked `esp32bt-bridge` in the file header: BlueSMiRF
+connect/scan timeouts; `log_e` instead of `Serial.printf` for "RX Full" (Serial is the bridged UART); a server
+security setter for pairing mode 1; an initialized bond count in `deleteAllBondedDevices()`; not compiled in
+NimBLE-only images. SPP is not BLE, so the "no in-house BLE" rule does not apply to it; it is RTK Everywhere's code.
 
-1. `connect(remoteName, scanTimeoutMs)` and `connect(address, ..., connectTimeoutMs)`. SparkFun BlueSMiRF had these;
-   `AT-BluetoothConnectTimeoutMs` needs them.
-2. `log_e` instead of `Serial.printf` for "RX Full". `Serial` is the bridged UART here, so the message would have been
-   injected into the user's data stream.
-3. `setServerSecurity()`: RTK Everywhere hard-codes `ESP_SPP_SEC_NONE` for the SPP server. Pairing mode 1 needs
-   an authenticated (MITM) link.
-4. `deleteAllBondedDevices()` passed an uninitialized count to `esp_bt_gap_get_bond_device_list()`.
+### BLE on Bluedroid (default): ESP32_BleSerial BleBufferedSerial
 
-It also compiles only where Classic Bluetooth exists (`CONFIG_BT_CLASSIC_ENABLED`).
+Used exactly as RTK Everywhere v3.5 `bluetoothSelect.h` does: `BTLESerial` derives from `BleBufferedSerial`,
+`begin(name, service, rx, tx, -1)` with the Nordic UART Service UUIDs and `led_pin` -1, the library's default queue
+(10 packets), TX timeout (200 ms) and notify delay (20 ms). RTK Everywhere installs `sparkfun/ESP32_BleSerial` from git
+without a version; that fork's code is identical to **ESP32_BleSerial 3.0.1** on the Arduino Library Manager
+(upstream merged SparkFun's changes), which `build.sh` pins.
 
-Considered instead:
-* **The core's own BluetoothSerial (3.0.7).** It has no runtime queue sizes (`AT-BluetoothRxSize` / `TxSize` would stop
-  working) and allocates its queues in internal RAM, which is tight with WiFi + BT + BLE running.
+Wiring details (all through public API, the library is not modified):
+* Connect/disconnect: the library's `setConnectCallback()`, plus the 100 ms `connected()` poll in `bluetoothUpdate()`.
+* `ATH`: the library has no disconnect call; `BleSerialServer::getInstance().Server` (public) is the Arduino
+  `BLEServer`, and `disconnect(getConnId())` drops the client.
+* `ATI` shows what the library exposes: connected or not, and its packet size (`maxBleTransferSize()`, peer MTU - 5).
 
-### BLE: BleNusSerial (instead of BleBufferedSerial)
+**Known limits of BleBufferedSerial 3.0.1, and why they are fine at GNSS data rates:**
 
-RTK Everywhere v3.5 uses `BleBufferedSerial` from SparkFun's fork of ESP32_BleSerial, installed from git without a
-version. That fork's code is identical to ESP32_BleSerial **3.0.1** on the Arduino Library Manager (upstream merged
-SparkFun's pull request #26). Reading it for use in a serial bridge:
-
-| BleBufferedSerial 3.0.1 | Effect on a bridge |
+| Limit | Effect |
 |---|---|
-| `flush()` puts a packet in a 10-entry queue and logs "BLE queue full, dropping packet" when full; `write()` still reports every byte as written | Silent data loss whenever the UART is faster than BLE for a moment |
-| `write()` returns 0 while the peer MTU is below 50 | Centrals that never request an MTU exchange receive nothing |
-| `delay(notifyDelay)` = 20 ms after every notification | Caps throughput at one packet per 20 ms (e.g. 20 bytes/20 ms = 1 KB/s at MTU 23) |
-| Fixed 4 KB RX ring, one packet TX buffer | No room for a phone pushing corrections faster than the UART drains |
-| `led_pin` defaults to 13 (2.0.1: both `begin()` overloads; 3.0.1: the overload with service UUIDs) | Drives the BlueSMiRF CONNECT LED (RTK Everywhere passes -1 since v2.1) |
-| No disconnect API | `ATH` / mode changes cannot drop a BLE client |
+| A 10-packet send queue; when it is full, `flush()` logs "BLE queue full, dropping packet" and the packet is lost. `write()` still reports every byte as written. | Bursts larger than 10 packets that arrive faster than the queue drains are lost (10 x 180 B = 1.8 KB at iOS's usual MTU 185). There is no backpressure to the UART/RTS on BLE. |
+| `write()` sends nothing until the peer MTU is 55 or more (it checks MTU - 5 >= 50). | A central that never asks for a larger MTU receives nothing. iOS (185) and SW Maps/nRF Connect on Android (247 or more) negotiate larger MTUs. The firmware counts such bytes as "not accepted" in `ATI`. |
+| After each notification the send task waits 20 ms. | At most one packet per 20 ms: 9,000 B/s at MTU 185, about 12,100 B/s at MTU 247, 25,600 B/s at MTU 517. |
+| The TX characteristic also has the "write without response" property. | RTK Everywhere removes it with a `sed` on the installed library ("remove the BLE multiple write characteristics"); this repo does not edit libraries. Apps that write corrections to the RX characteristic (the NUS rule) are not affected. |
 
-So `src/BleNus/BleNusSerial` keeps the same idea (Nordic UART Service, buffered, thread-safe writes) and the same core
-BLE library underneath, and changes the parts above:
+GNSS NMEA output is a few hundred bytes per epoch: roughly 250 B/s at 1 Hz for GGA+RMC+GSA+VTG, 1.2 KB/s at 1 Hz with
+full multi-constellation GSV, 6 KB/s at 5 Hz with everything. That is well inside 9-12 KB/s. Full GSV output at
+10 Hz (about 12 KB/s) is at the limit: reduce GSV, use SPP, or use the NimBLE option. RTCM corrections go the other way
+(phone -> bridge), which these limits do not affect.
 
-* **Backpressure.** Writes go into a FreeRTOS stream buffer (`btTxSize`, default 10 KB; PSRAM when present). When it
-  is full, `write()` waits up to `AT-BleWriteTimeoutMs` (250 ms) and returns what fit; the bridge keeps the rest in
-  `serialReceiveBuffer`, which in turn de-asserts RTS when flow control is on. Nothing is dropped while the central is
-  subscribed.
-* **Pacing by link state.** One TX task sends `MTU - 3` byte notifications as long as the controller has free buffers
-  (`esp_ble_get_cur_sendable_packets_num`) and GATT is not congested (`ESP_GATTS_CONGEST_EVT`), the pattern of
-  ESP-IDF's BLE throughput example. A refused notification is retried, not dropped.
-* **MTU.** Local MTU 517 (`BLEDevice::setMTU`) so the negotiated MTU is whatever the central asks for (iOS typically
-  185, Android up to 517). Before any exchange it sends 20-byte packets instead of nothing.
-* **Link setup after connect.** Requests 15-30 ms connection interval, latency 0, 6 s supervision timeout (inside
-  Apple's Accessory Design Guidelines, R32 Update 2, section 57.6, so iOS accepts it), LE Data Length 251, and on
-  Bluetooth 5 chips (S3/C3/C6) the 2M PHY.
-* **Subscription aware.** Data is held until the central enables notifications on TX. A central that connects but
-  never subscribes cannot stall the bridge: once its buffer is full, further bytes for it are dropped and counted.
-* **Callbacks and disconnect.** Connect/disconnect come from the stack (`BLEServerCallbacks`) and are applied by
-  `bluetoothUpdate()`; `disconnect()` closes the GATT connection; advertising restarts after a disconnect.
-* **No GPIO handling.** LEDs stay with `LED.ino`.
+### BLE on NimBLE (optional, BLE-only mode): BLE Serial - NUS on NimBLE-Arduino
 
-Service layout (Nordic UART Service, so nRF Connect, nRF Toolbox UART, Serial Bluetooth Terminal, Bluefruit Connect,
-LightBlue and SW Maps work without setup):
+For BLE-only operation the firmware can use NimBLE instead of Bluedroid, through two maintained libraries:
+**NimBLE-Arduino 2.6.1** (h2zero, Apache-2.0, released 2026-12-20) and **BLE Serial - NUS 2.2.0** (Urs Utzinger,
+[uutzinger/Arduino_BLESerial](https://github.com/uutzinger/Arduino_BLESerial), MIT, released 2026-12-19) with its
+helpers UUtzinger_RingBuffer 2.1.1 and UUtzinger_logger 3.0.0 (MIT). The adapter is `bluetoothNimble.cpp`.
 
-| Characteristic | UUID | Properties | Direction |
-|---|---|---|---|
-| Service | `6E400001-B5A3-F393-E0A9-E50E24DCCA9E` | | |
-| RX | `6E400002-B5A3-F393-E0A9-E50E24DCCA9E` | Write, Write Without Response | phone -> bridge -> UART |
-| TX | `6E400003-B5A3-F393-E0A9-E50E24DCCA9E` | Notify | UART -> bridge -> phone |
+What the library gives the bridge (from its source):
+* Nordic UART Service with the same UUIDs; RX characteristic Write + Write Without Response; TX Notify.
+* Notifications sized from the **negotiated** MTU (works at MTU 23), retried on NimBLE congestion
+  (`BLE_HS_ENOMEM`, `EBUSY`) with adaptive pacing; queued data cleared when a link ends.
+* `write()` is a bounded blocking enqueue (250 ms) that returns the bytes accepted. The bridge retries the rest
+  while the client stays subscribed, so the UART side gets **backpressure instead of drops** on NimBLE.
+* `disconnectClient()` for `ATH`, connect/disconnect hooks, statistics (bytes, drops, MTU, queue) for `ATI`.
+* Its diagnostics default to `Serial`, which is the bridged UART here, so the adapter sends them to a null output.
 
-RTK Everywhere also runs a second BLE service for its CLI and a battery service; a serial bridge needs neither.
+Libraries considered and not used:
+* **afpineda/NuS-NimBLE-Serial 4.2.1** (Dec 2025). License is Creative Commons Attribution 4.0, which allows
+  redistribution with attribution but is not a software license. Its `write()` cuts data into chunks of
+  `NimBLEDevice::getMTU()`, which is NimBLE's *preferred* MTU (255), not the negotiated one; NimBLE truncates every
+  ATT packet to the negotiated MTU (`ble_att_truncate_to_mtu()`), so writes larger than the phone's MTU - 3 lose bytes
+  silently. Its RX characteristic has no Write Without Response.
+* **senseshift/arduino-ble-serial 1.2.2** (MIT, Dec 2025). `write()` sets the characteristic value without chunking
+  and `write(byte)` overwrites the previous byte until `flush()`; it is a thin wrapper, not a bridge transport.
 
-Considered instead:
-* **NimBLE-Arduino.** Smaller and faster BLE host, but it cannot run next to Bluedroid, and Classic SPP on the original
-  ESP32 needs Bluedroid. SPP + BLE dual mode on the BlueSMiRF (the primary board) therefore rules it out there. Using
-  NimBLE only on the BLE-only chips would mean two BLE implementations to keep identical. It is the first thing to try
-  if flash on the 4 MB boards gets tight (see sizes below).
-* **ESP-IDF GATT API directly.** BleNusSerial already calls `esp_ble_gatts_send_indicate` and the congestion events
-  directly where it matters; the rest (service creation, advertising) is simpler through the core BLE library.
+#### Runtime or build-time choice
+
+Tested on core 3.0.7: the core's Bluedroid (BLE library + BluetoothSerial) and NimBLE-Arduino 2.6.1 link into one
+ESP32 image without duplicate symbols when NimBLE is only included from its own source file (their headers cannot be
+combined in one file). The only symbols both define are TinyCrypt's, which `libbt.a` uses only for ESP BLE Mesh; the
+firmware does not use Mesh, so those objects are never linked. So:
+
+* **`bluesmirf-v2` image: both stacks, chosen at boot.** `AT-BleStack` (0 = Bluedroid, default; 1 = NimBLE) applies
+  when `AT-BluetoothType=1` (BLE only), after `ATW` + `ATZ`. The 3.75 MB app slots have room (see sizes below).
+* **4 MB boards: separate `-nimble` images** (`esp32-devkit-nimble`, `esp32s3-devkit-nimble`, `esp32c3-devkit-nimble`,
+  `esp32c6-devkit-nimble`). They contain only NimBLE, so they are BLE only (no SPP even on the original ESP32).
+  A dual-stack image would not fit next to two OTA slots there.
+
+Mode rules (refuse, with a message):
+* `AT-BleStack=1` while `AT-BluetoothType` is not 1: refused, "NimBLE runs only in BLE-only mode. Set
+  AT-BluetoothType=1 first, then AT-BleStack=1."
+* `AT-BluetoothType=0` or `3` while `AT-BleStack=1`: refused, "SPP needs the Bluedroid stack. Set AT-BleStack=0 first."
+* A NimBLE-only image refuses `AT-BluetoothType=0/3` and `AT-BleStack=0` ("install the standard image").
+* A stored combination that cannot run (for example restored from an older image) starts on Bluedroid, and `ATI` says
+  `AT-BleStack=1 (NimBLE) is ignored`.
+
+Firmware updates keep the stack: NimBLE-only images update from the manifest entry `<board>-nimble`, the others from
+`<board>`, and each manifest entry also names its stacks (`Stack`: `Bluedroid`, `NimBLE`, `Bluedroid+NimBLE`), which
+the updater checks. The release tooling refuses to write a `-nimble` entry for an image with Bluedroid or the reverse.
+
+#### Should NimBLE be the default on S3/C3/C6?
+
+Those chips are BLE only, so NimBLE loses nothing there. The `-nimble` images are smaller (table below) and leave more
+RAM. It is not the default: Robert decides after the hardware test (TESTING.md step 4N).
+
+### Sizes (core 3.0.7, DebugLevel none)
+
+App image and static RAM (`.data` + `.bss`, as reported by the build). Heap used at runtime by each stack can only be
+measured on hardware (`ATI` prints free heap; TESTING.md).
+
+| Board | Image | BLE stacks | App image (of app slot) | Static RAM (bytes) |
+|---|---|---|---|---|
+| BlueSMiRF v2 | `bluesmirf-v2` | Bluedroid + NimBLE | 2.07 MB (52%) | 71,968 |
+| ESP32 DevKit | `esp32-devkit` | Bluedroid | 1.91 MB (94%) | 66,380 |
+| ESP32 DevKit | `esp32-devkit-nimble` | NimBLE | 1.40 MB (68%) | 60,716 |
+| ESP32-S3-DevKitC-1 | `esp32s3-devkit` | Bluedroid | 1.68 MB (82%) | 68,460 |
+| ESP32-S3-DevKitC-1 | `esp32s3-devkit-nimble` | NimBLE | 1.31 MB (64%) | 52,784 |
+| ESP32-C3-DevKitM-1 | `esp32c3-devkit` | Bluedroid | 1.80 MB (88%) | 61,556 |
+| ESP32-C3-DevKitM-1 | `esp32c3-devkit-nimble` | NimBLE | 1.36 MB (67%) | 45,708 |
+| ESP32-C6-DevKitC-1 | `esp32c6-devkit` | Bluedroid | 1.89 MB (93%) | 65,612 |
+| ESP32-C6-DevKitC-1 | `esp32c6-devkit-nimble` | NimBLE | 1.45 MB (71%) | 49,428 |
+
+For the BlueSMiRF, single-stack builds of the same code (measurement only, not published) are 1.93 MB / 66,444 bytes
+(Bluedroid only) and 1.42 MB / 60,796 bytes (NimBLE only): carrying NimBLE as a runtime option costs about 139 KB of
+flash and 5.5 KB of static RAM in the 8 MB image. On the 4 MB boards NimBLE images are 0.37 to 0.51 MB smaller and use
+5.7 to 16.2 KB less static RAM; NimBLE-Arduino's library description also claims about 100 KB less RAM than
+Bluedroid, which the hardware test should confirm (`ATI` free heap).
 
 ### Radio modes
 
@@ -134,134 +171,123 @@ Considered instead:
 
 | Value | Mode | Chips |
 |---|---|---|
-| 0 | SPP only (Android, Windows, Linux, macOS serial ports) | ESP32 |
-| 1 | BLE only, name gets `-BLE` suffix as before (iOS, Android BLE apps) | all |
+| 0 | SPP only (Android, Windows, Linux, macOS serial ports) | ESP32 (Bluedroid images) |
+| 1 | BLE only, name gets `-BLE` suffix as before (iOS, Android BLE apps). Bluedroid, or NimBLE with `AT-BleStack=1` | all |
 | 2 | Off | all |
-| 3 | SPP + BLE at the same time, one name for both | ESP32 |
+| 3 | SPP + BLE at the same time, one name for both, Bluedroid | ESP32 (Bluedroid images) |
 
-Default: **3 (SPP + BLE)** on ESP32 boards (as RTK Everywhere), **1 (BLE)** on ESP32-S3/C3/C6. Units upgraded from
-v1.x keep their stored type: an SPP BlueSMiRF stays SPP. A mode change is applied by `ATW` + `ATZ` (reboot).
+Default: **3 (SPP + BLE)** on ESP32 boards (as RTK Everywhere; Robert confirmed for the BlueSMiRF), **1 (BLE)** on
+ESP32-S3/C3/C6 and NimBLE-only images. Units upgraded from v1.x keep their stored type. Mode changes apply after `ATW`
+and `ATZ`.
 
 The running mode (`ATI` shows it) can differ from the setting:
-* ESP32-S3/C3/C6 have no Classic Bluetooth: 0 and 3 are refused by the command and run as BLE if stored.
-* SPP + BLE on a unit that is pairing (`ATP`, PAIR button) or paired to another bridge (`AT-BluetoothPairedMac` /
-  `AT-BluetoothPairedName`) runs SPP only: bridge-to-bridge links are Classic. Pairing from SPP + BLE reboots into it.
+* No Classic Bluetooth on the chip or in the image: 0 and 3 are refused by the command and run as BLE if stored.
+* SPP + BLE on a unit that is pairing (`ATP`, PAIR button) or paired to another bridge runs SPP only: bridge-to-bridge
+  links are Classic. Pairing from SPP + BLE reboots into it.
 
 In SPP + BLE, both clients can be connected at once. Data from either goes to the UART (BLE read first, as RTK
-Everywhere); UART data goes to both. SPP sets the pace; a BLE client that falls behind by more than its buffer loses
-the excess (counted by `ATI`). With only one client connected, that client gets full backpressure.
+Everywhere); UART data goes to both. SPP sets the pace; BLE takes what BleBufferedSerial accepts.
 
 ### SDP and the Apple accessory record (not ported, on purpose)
 
-RTK Everywhere calls `esp_sdp_init()` / `esp_sdp_create_record()` to publish an Apple iAP2 SDP record. Two things make
-that unusable here:
-
-1. **The SDP API is not in the stock core.** `libbt.a` in core 3.0.7 has no `esp_sdp_*` symbols
-   (`CONFIG_BT_SDP_COMMON_ENABLED` is off). RTK Everywhere's Dockerfile replaces the core's `libbt.a` (and four mbedTLS
-   libraries) with its own 23 MB prebuilt copies from `Firmware/RTK_Everywhere/Patch/`.
-2. **The record is only useful with an Apple MFi authentication coprocessor**, which RTK Everywhere talks to through
-   SparkFun's private Apple Accessory and Authentication libraries (`COMPILE_AUTHENTICATION`). Without the chip, iOS
-   rejects iAP2. The BlueSMiRF has no such chip.
-
-The SPP service's own SDP record is created by Bluedroid (`esp_spp_start_srv`), as before. iOS devices use BLE.
-If a board with an MFi coprocessor is ever added, the RTK Everywhere `esp_sdp_callback()` code and the patched
-`libbt.a` are the starting point.
+RTK Everywhere publishes an Apple iAP2 SDP record with `esp_sdp_*`. Those functions are not in the stock core 3.0.7
+`libbt.a`; RTK Everywhere replaces the core's `libbt.a` and mbedTLS libraries with its own prebuilt copies. The record
+is only useful with an Apple MFi authentication coprocessor (SparkFun's private libraries), which the BlueSMiRF does
+not have. The SPP service's own SDP record is created by Bluedroid as before. iOS devices use BLE.
 
 ### Pairing and security
 
-SPP (`AT-BluetoothPairingMode`):
-
-| Value | Behaviour |
-|---|---|
-| 0 (default) | Secure Simple Pairing "Just Works" (no prompt on modern hosts), legacy PIN `AT-BluetoothPin` (default 1234) for hosts older than Bluetooth 2.1. Same as before. |
-| 1 | Numeric comparison. The host shows a 6-digit code; the bridge prints it on the UART and accepts only if the PAIR button is pressed within 30 s. The SPP server requires an authenticated (MITM) link, so a host cannot fall back to Just Works. Hosts with only a keyboard (no display) cannot pair in this mode. |
-
-`ATK` deletes all stored Classic bonds.
-
-BLE uses no pairing or encryption (as ESP32_BleSerial and RTK Everywhere). Anyone in range can connect while the
-bridge is advertising. A bonding option for BLE is a possible addition.
+SPP (`AT-BluetoothPairingMode`): 0 (default) Secure Simple Pairing "Just Works" + legacy PIN `AT-BluetoothPin` for
+pre-2.1 hosts, as before; 1 = numeric comparison, the code is printed on the UART and accepted only if the PAIR button
+is pressed within 30 s (the SPP server requires an authenticated link). `ATK` deletes all stored Classic bonds.
+BLE uses no pairing or encryption on either stack (as ESP32_BleSerial and RTK Everywhere).
 
 ### Flow control, buffers and throughput
 
 * Every byte read from the UART goes into `serialReceiveBuffer`; `btWriteTask` sends 512-byte frames, or a partial
-  frame once no new byte has arrived for `AT-PartialFrameTimeoutMs` (default 50 ms; 0 = send at once). The timeout
-  was documented before but never took effect (the timer variable was never updated), so short messages now wait up
-  to 50 ms by default.
-* `bluetoothWrite()` returns only when the radio took every byte or the link dropped. A slow link fills
-  `serialReceiveBuffer`; at `AT-RtsStopSendingPercent` free space RTS is de-asserted (with `AT-FlowControl=1`), and
-  re-asserted at `AT-RtsStartSendingPercent`.
-* Data toward the UART waits for CTS (with flow control on) in `serialTransmitBuffer`.
-* Flow control uses GPIO pins under firmware control (the BlueSMiRF design), so any GPIO can be CTS/RTS on the
-  generic boards (`AT-CtsPin`, `AT-RtsPin`). They are unassigned by default on dev kits.
+  frame once no new byte has arrived for `AT-PartialFrameTimeoutMs`. **Default 0 (send at once)** (Robert's decision
+  2026-12-22): that is how SparkFun's v1.x actually behaved, because its timer was never updated. Units migrated from
+  v1.x get 0; units that ran the PR #4 pre-release builds and still have that build's default 50 get 0; any other value
+  someone set is kept. A larger value groups short messages into fewer packets at the cost of latency.
+* SPP: `bluetoothWrite()` returns only when the SPP library took every byte or the link dropped, so a slow link fills
+  `serialReceiveBuffer` and, with `AT-FlowControl=1`, de-asserts RTS.
+* BLE on Bluedroid: one write per frame into BleBufferedSerial (limits above; no backpressure).
+* BLE on NimBLE: the frame is retried while the client is subscribed (backpressure).
+* Bytes a BLE library did not take are counted in `ATI` ("not accepted by the library").
+* Flow control pins are GPIOs under firmware control (`AT-CtsPin`, `AT-RtsPin` on generic boards).
 
-Buffer sizes (defaults sized for the BlueSMiRF's PSRAM; clamped on boards without PSRAM):
+Buffer sizes (defaults sized for the BlueSMiRF's PSRAM; clamped without PSRAM): UART driver RX 500 KB (16 KB),
+UART -> Bluetooth `AT-SerialReceiveBufferSize` 500 KB (32 KB), Bluetooth -> UART `AT-SerialTransmitBufferSize` 500 KB
+(16 KB), SPP RX queue `AT-BluetoothRxSize` 10 KB (4 KB), SPP TX queue `AT-BluetoothTxSize` 10,240 packets (512). The
+BLE libraries have their own fixed buffers (BleBufferedSerial: 4 KB RX, 10 packets TX; BLE Serial - NUS: 4 KB each).
+The serial buffer sizes apply at boot.
 
-| Buffer | Setting | Default (PSRAM) | Without PSRAM |
-|---|---|---|---|
-| UART driver RX | `uartReceiveBufferSize` (not an AT setting) | 500 KB | 16 KB |
-| UART -> Bluetooth | `AT-SerialReceiveBufferSize` | 500 KB | 32 KB |
-| Bluetooth -> UART | `AT-SerialTransmitBufferSize` | 500 KB | 16 KB |
-| SPP RX queue / BLE RX buffer | `AT-BluetoothRxSize` | 10 KB | 4 KB |
-| SPP TX queue (packets) / BLE TX buffer (bytes) | `AT-BluetoothTxSize` | 10,240 | 512 packets / 8 KB |
-
-The serial buffer sizes now apply at boot. Before, `ATX` copied a new size into the settings without reallocating the
-buffers, so a larger size made the ring-buffer code write past the end of the allocation.
-
-How long the buffers carry the UART through a Bluetooth stall without flow control (8N1 = 10 bits per byte):
-
-| | 115,200 baud (11,520 B/s) | 921,600 baud (92,160 B/s) |
-|---|---|---|
-| BlueSMiRF (PSRAM, 1,024,000 B on the UART -> BT side) | 88.9 s | 11.1 s |
-| No PSRAM (49,152 B) | 4.3 s | 0.53 s |
-
-Maximum rates:
-* **UART:** `AT-SerialSpeed` accepts 300 to 5,000,000 baud (the ESP32 UART range). The previous list (2400 to 921600)
-  is still accepted.
-* **Sustained rate** is set by the Bluetooth link, not the UART. Above it, use RTS/CTS flow control, or the buffers
-  above fill and the UART driver starts dropping bytes.
-* **SPP:** SparkFun specifies BlueSMiRF v2 for "duplex transmissions up to 921600bps" (README). The SPP code path here
-  is RTK Everywhere's; it has not been measured on this hardware yet (see TESTING.md for the test).
-* **BLE upper bound** = packets per connection event x (MTU - 3) / connection interval. The number of packets per
-  event is up to the phone. With the requested 15 ms interval:
-
-  | MTU (payload) | 1 packet/event | 4 packets/event |
-  |---|---|---|
-  | 23 (20 B, no MTU exchange) | 1,333 B/s (~13 kbaud) | 5,333 B/s (~53 kbaud) |
-  | 185 (182 B, typical iOS) | 12,133 B/s (~121 kbaud) | 48,533 B/s (~485 kbaud) |
-  | 247 (244 B, typical Android) | 16,267 B/s (~163 kbaud) | 65,067 B/s (~651 kbaud) |
-
-  At 30 ms (if the central picks the top of the range) halve these. For a BLE link, 115,200 baud is a safe sustained
-  rate when the phone negotiates a large MTU; faster needs flow control or burst-only traffic.
+Maximum rates: `AT-SerialSpeed` accepts 300 to 5,000,000 baud. The sustained rate is set by the Bluetooth link.
+SparkFun specifies the BlueSMiRF v2 for "duplex transmissions up to 921600bps" over SPP; not yet measured on this
+firmware (TESTING.md). BLE on Bluedroid: see the BleBufferedSerial limits above. BLE on NimBLE: bounded by the phone's
+connection interval and MTU; to be measured.
 
 ### Reconnects
 
-* SPP server and BLE advertising restart automatically after a client leaves.
-* A unit paired to another bridge (`ATP` or PAIR button) reconnects to its mate every 5 s after the link drops, using
-  the same steps as at power-up. Before, the master side stayed disconnected until a reboot.
+SPP server and BLE advertising restart after a client leaves. A unit paired to another bridge reconnects to its mate
+every 5 s after the link drops.
 
 ### LEDs
 
-The BlueSMiRF LED behaviour is unchanged. On dev kits with one addressable RGB LED, CONNECT shows blue and STATUS green.
+BlueSMiRF LED behaviour is unchanged (no BLE library drives a pin). Dev kits with one addressable RGB LED: CONNECT
+blue, STATUS green.
 
-### Flash use (core 3.0.7, DebugLevel none)
+## Firmware updates: pinned GitHub root CAs
 
-| Board | App image | App partition |
+Firmware is built and downloaded only on GitHub (Robert's decision, no self-hosting). The updater (`ATC`, `ATU`)
+follows `github.com/rcdemuth/esp32bt-bridge/releases/latest/download/esp32bt-bridge-ota.json` and the asset redirect,
+and every TLS connection must chain to a root pinned in
+[`Firmware/BlueSMiRF-v2/certs/github-roots.pem`](../Firmware/BlueSMiRF-v2/certs/github-roots.pem). The firmware
+header `src/Ota/GithubRoots.h` is generated from that file (`python3 tools/github_roots.py header`; the host tests fail
+if they differ). One combined CA string serves every redirect hop (core 3.0.7's `WiFiClientSecure::setCACert` parses
+all certificates in it). If the check fails, nothing is installed and the unit prints: "TLS certificate check failed
+... Update over USB or wait for a release with new certificates". The SHA-256 check from the manifest stays on top.
+mbedTLS in core 3.0.7 does not check certificate dates (`MBEDTLS_HAVE_TIME_DATE` off), so no clock sync is needed.
+
+Roots (checked with openssl and against the Mozilla store, certifi 2026.11.20, on 2026-12-22):
+
+| Root | Used by | Why pinned |
 |---|---|---|
-| bluesmirf-v2 | 1.92 MB | 3.75 MB (48%) |
-| esp32-devkit | 1.91 MB | 1.94 MB (93%) |
-| esp32s3-devkit | 1.66 MB | 1.94 MB (81%) |
-| esp32c3-devkit | 1.84 MB | 1.94 MB (90%) |
-| esp32c6-devkit | 1.93 MB | 1.94 MB (94%) |
+| USERTrust ECC Certification Authority | github.com (Sectigo DV E36 -> Sectigo Public Server Authentication Root E46, cross-signed by USERTrust ECC) | in use |
+| ISRG Root X1 | release-assets.githubusercontent.com, the current asset host (Let's Encrypt YR2 -> ISRG Root YR, cross-signed by X1); objects.githubusercontent.com (earlier asset host, same chain, still checked) | in use |
+| Sectigo Public Server Authentication Root E46, R46 | none today | GitHub's chain already passes through E46; if the cross-sign is dropped, the chain ends at E46 |
+| USERTrust RSA Certification Authority | none today | Sectigo's RSA sibling of the github.com root |
+| ISRG Root X2 | none today | Let's Encrypt's ECDSA root |
 
-The 4 MB boards keep two OTA slots so `ATU` works, which leaves little headroom. Options if a later change does not
-fit: NimBLE on the BLE-only chips, or a single-slot layout without WiFi updates.
+The four backups add about 6 KB of flash (all six about 9 KB). ISRG Root YR is not in the Mozilla store yet, so it is not pinned; the weekly
+check will report it if GitHub's chain starts ending there.
+
+**A unit in the field only gets new pins by updating.** If GitHub moves to a root that is not pinned before a unit
+updates, that unit needs one USB flash (TESTING.md). [`.github/workflows/check-github-certs.yml`](../.github/workflows/check-github-certs.yml)
+runs weekly: it follows the real redirect chains (manifest URL and a real release asset, so a new asset host is
+caught), identifies each host's root by matching the top issuer against the Mozilla store, and compares with the
+pinned set. No change: one log line. A change: it updates the PEM and `certs/github-hosts.json`, regenerates the
+header, builds every target and runs the host tests, merges the update into main through a pull request, and opens
+an issue saying a new release is needed. It never publishes a release.
 
 ## Known limits and follow-ups
 
-* Not verified on hardware (no flashing possible from CI). See TESTING.md.
-* Firmware update TLS does not validate certificates (same as the previous updater); the SHA-256 in the release
-  manifest protects against corrupted downloads, not against an attacker who can also rewrite the manifest.
-* A notification the stack accepts but later fails (`ESP_GATTS_CONF_EVT` error) is not retried; BLE writes from the
-  phone that overflow the RX buffer are dropped (counted as RX overruns in `ATI`).
-* BLE has no pairing/encryption option yet.
-* Core 3.3+/4.x and NimBLE on BLE-only chips are the next upgrades to evaluate.
+* Not verified on hardware. See TESTING.md.
+* BLE on Bluedroid has the BleBufferedSerial limits above (drops when its queue is full, nothing below MTU 55,
+  20 ms per packet). Fallback if it proves unworkable: plain `BleSerial` from the same library (used by SparkFun's
+  F9P firmware, SparkFun_RTK_Firmware v4.4); only after asking Robert.
+* BLE has no pairing/encryption option.
+* Core 3.3+/4.x: later.
+
+## Experimental branches
+
+Two branches keep BLE code written for this repository before the "no in-house BLE library" rule. They are
+**experimental and unmaintained**, will not be deleted, and are open to anyone who wants to take them on:
+
+* [`experimental/blenus-serial`](https://github.com/rcdemuth/esp32bt-bridge/tree/experimental/blenus-serial): the
+  PR #4 firmware with `BleNusSerial` (Bluedroid). Built and passed CI. Offers backpressure instead of drops, works at
+  MTU 23, pacing by the controller's free buffers and GATT congestion instead of a fixed delay, Apple-compliant
+  connection parameters, DLE 251, 2M PHY on Bluetooth 5 chips, and link statistics.
+* [`experimental/ble-nimble-wip`](https://github.com/rcdemuth/esp32bt-bridge/tree/experimental/ble-nimble-wip): the
+  same design split into a stack-independent base plus Bluedroid and NimBLE adapters (NimBLE option with pacing by
+  NimBLE's own flow control). Unfinished, never compiled.

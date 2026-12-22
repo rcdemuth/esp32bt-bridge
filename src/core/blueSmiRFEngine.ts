@@ -459,10 +459,18 @@ export class BlueSMiRFEngine {
     if (key === 'bluetoothtype') {
       const val = parseInt(value, 10);
       if (![0, 1, 2, 3].includes(val)) return { success: false, error: 'Type must be 0 (SPP), 1 (BLE), 2 (OFF) or 3 (SPP+BLE)' };
+      if ((val === 0 || val === 3) && this.settings.bleStack === 1) return { success: false, error: 'SPP needs the Bluedroid stack. Set AT-BleStack=0 first, then AT-BluetoothType.' };
       this.settings.btType = val as BluetoothRadioType;
       return { success: true };
     }
 
+    if (key === 'blestack') {
+      const val = parseInt(value, 10);
+      if (val !== 0 && val !== 1) return { success: false, error: 'BleStack must be 0 (Bluedroid) or 1 (NimBLE)' };
+      if (val === 1 && this.settings.btType !== 1) return { success: false, error: 'NimBLE runs only in BLE-only mode. Set AT-BluetoothType=1 first, then AT-BleStack=1.' };
+      this.settings.bleStack = val;
+      return { success: true };
+    }
     if (key === 'bluetoothpairingmode') {
       const val = parseInt(value, 10);
       if (val !== 0 && val !== 1) return { success: false, error: 'Pairing mode must be 0 (Just Works + PIN) or 1 (confirm with PAIR button)' };
@@ -603,6 +611,7 @@ export class BlueSMiRFEngine {
       bluetoothtxsize: this.settings.btTxSize,
       bluetoothtype: this.settings.btType,
       bluetoothpairingmode: this.settings.btPairingMode,
+      blestack: this.settings.bleStack,
       uarttxpin: this.settings.uartTxPin,
       uartrxpin: this.settings.uartRxPin,
       ctspin: this.settings.ctsPin,
@@ -651,6 +660,7 @@ export class BlueSMiRFEngine {
       `BluetoothPin: "${this.settings.btPin}"`,
       `BluetoothRxSize: ${this.settings.btRxSize}`,
       `BluetoothTxSize: ${this.settings.btTxSize}`,
+      `BleStack: ${this.settings.bleStack} (${this.settings.bleStack === 1 ? 'NimBLE' : 'Bluedroid'})`,
       `BluetoothPairingMode: ${this.settings.btPairingMode}`,
       `BluetoothType: ${this.settings.btType} (${['SPP (Serial Port Profile)', 'BLE (Low Energy)', 'OFF', 'SPP + BLE'][this.settings.btType]})`,
       'OK\r\n'

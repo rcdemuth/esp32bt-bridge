@@ -23,7 +23,6 @@
 #   FIRMWARE_VERSION_MAJOR / FIRMWARE_VERSION_MINOR   Version baked into firmware (default 1 / 1)
 #   DEBUG_LEVEL          none | error | warn | info | debug | verbose (default none)
 #   ARDUINO_CLI          Path to arduino-cli (default: on PATH, else installed into ./.tools)
-#   EXTRA_CPPFLAGS       Extra compiler defines, e.g. "-DCOMPILE_IMU -DIMU_TYPE=1" (see docs/hardware/IMU_DRIVER.md)
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -133,7 +132,7 @@ build_target() {
   local work="$CACHE_ROOT/$target" out="$OUT_ROOT/$target"
   mkdir -p "$work" "$out"
 
-  local props=(--build-property "compiler.cpp.extra_flags=-DFIRMWARE_VERSION_MAJOR=${FIRMWARE_VERSION_MAJOR} -DFIRMWARE_VERSION_MINOR=${FIRMWARE_VERSION_MINOR} ${EXTRA_CPPFLAGS:-}")
+  local props=(--build-property "compiler.cpp.extra_flags=-DFIRMWARE_VERSION_MAJOR=${FIRMWARE_VERSION_MAJOR} -DFIRMWARE_VERSION_MINOR=${FIRMWARE_VERSION_MINOR}")
   if [[ -n "$PARTITIONS_CSV" ]]; then
     # Feed the custom partition table to the core without modifying the installed core:
     # platform.txt skips its own partition copy when <build.path>/partitions.csv already exists.

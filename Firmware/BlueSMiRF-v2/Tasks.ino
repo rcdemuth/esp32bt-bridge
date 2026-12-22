@@ -67,10 +67,12 @@ void btReadTask(void *e)
                 else // This is just a character in the stream, ignore
                 {
                     // Pass any escape characters that turned out to not be a complete escape sequence
+                    // These are remote (Bluetooth) escape characters, so replay btEscapeCharacter ('+' by default),
+                    // not the local serial escapeCharacter ('$'), otherwise the data stream is corrupted.
                     while (remoteEscapeCharsReceived-- > 0)
-                        bluetoothSerialAddToOutputBuffer(settings.escapeCharacter);
+                        bluetoothSerialAddToOutputBuffer(settings.btEscapeCharacter);
 
-                    // Pass byte to the output buffer, which will get sent to Serial.write
+                    // Pass byte to the output buffer, which will get sent to SerialBridge.write
                     bluetoothSerialAddToOutputBuffer(incoming);
 
                     lastByteReceived_ms = millis();
@@ -89,7 +91,11 @@ void btReadTask(void *e)
     } // End while(true)
 }
 
-// Read from serialReceiveBuffer and write to SPP.
+// Read from serialReceiveBuffer and write to the Bluetooth link(s).
+// Full 512-byte frames go out at once. A partial frame goes out once no new serial data has arrived for
+// settings.serialPartialFrameTimeoutMs (AT-PartialFrameTimeoutMs, 0 = send immediately).
+// (Previously the timer was never updated, so partial frames were always sent immediately.)
+// bluetoothWrite() waits for the radio, so a slow link backs up serialReceiveBuffer and, with flow control, RTS.
 void btWriteTask(void *e)
 {
     uint8_t btFrame[512];
@@ -101,7 +107,8 @@ void btWriteTask(void *e)
         while (availableRXBytes())
         {
             uint8_t incoming = serialReceiveBuffer[serialRxTail++];
-            serialRxTail %= settings.serialReceiveBufferSize;
+            serialRxTail %= serialRxBufferSize;
+            lastByteReceived_ms = millis();
 
             // Move to chunk'd array
             btFrame[bytesToSend++] = incoming;
@@ -118,15 +125,19 @@ void btWriteTask(void *e)
         } // End availableRXBytes()
 
         // If no new data arrives after X_ms, send out partial frame
-        if ((bytesToSend > 0) && ((millis() - lastByteReceived_ms) > settings.serialPartialFrameTimeoutMs))
+        if ((bytesToSend > 0) && ((millis() - lastByteReceived_ms) >= settings.serialPartialFrameTimeoutMs))
         {
-            bluetoothWrite(btFrame, bytesToSend); // Send this chunk to BT radio
+            // Match the full-frame path: only hand data to the radio when a link is up
+            if (bluetoothGetState() == BT_CONNECTED)
+                bluetoothWrite(btFrame, bytesToSend); // Send this chunk to BT radio
 
             bytesToSend = 0; // Start over
         }
 
-        // feedWdt();
-        taskYIELD();
+        if (availableRXBytes() == 0)
+            vTaskDelay(1); // Nothing to do: let lower priority tasks run
+        else
+            taskYIELD();
     } // End while(true)
 }
 
@@ -154,7 +165,7 @@ void serialReadStandardMode()
     static unsigned long lastEscapeCharEntered_ms;
     static uint8_t escapeCharsReceived = 0; // Used to enter command mode
 
-    int availableBufferSpace = settings.serialReceiveBufferSize - 1 - availableRXBytes();
+    int availableBufferSpace = serialRxBufferSize - 1 - availableRXBytes();
 
     // Assert RTS when there is enough space in the receive buffer
     if (rtsAsserted == false && availableBufferSpace >= rtsStartSendingBytes)
@@ -164,12 +175,12 @@ void serialReadStandardMode()
             systemPrintln("serialReceiveBuffer is open again");
     }
 
-    if (Serial.available())
+    if (SerialBridge.available())
     {
         ledRxOn(); // Turn on LED during serial reception
 
         // Scan while there are characters available and there is room to store them
-        while (Serial.available() && availableBufferSpace--)
+        while (SerialBridge.available() && availableBufferSpace--)
         {
             byte incoming = systemRead();
 
@@ -212,7 +223,7 @@ void serialReadStandardMode()
                     // Ignore this escape character, passing along to serialReceiveBuffer
                     // serialAddToOutputBuffer(incoming);
                     serialReceiveBuffer[serialRxHead++] = settings.escapeCharacter;
-                    serialRxHead %= settings.serialReceiveBufferSize; // Wrap as needed
+                    serialRxHead %= serialRxBufferSize; // Wrap as needed
 
                     lastByteReceived_ms = millis(); // Mark so that we will send partial buffer as needed
                 }
@@ -228,11 +239,11 @@ void serialReadStandardMode()
                     escapeCharsReceived--;
 
                     serialReceiveBuffer[serialRxHead++] = settings.escapeCharacter;
-                    serialRxHead %= settings.serialReceiveBufferSize; // Wrap as needed
+                    serialRxHead %= serialRxBufferSize; // Wrap as needed
                 }
 
                 serialReceiveBuffer[serialRxHead++] = incoming;   // Push incoming char to holding buffer
-                serialRxHead %= settings.serialReceiveBufferSize; // Wrap as needed
+                serialRxHead %= serialRxBufferSize; // Wrap as needed
             }
 
             // Deassert RTS when the buffer gets full
@@ -240,9 +251,9 @@ void serialReadStandardMode()
             {
                 rtsDeassert();
             }
-        }           // End Serial.available()
+        }           // End SerialBridge.available()
         ledRxOff(); // Turn off LED
-    }               // End Serial.available()
+    }               // End SerialBridge.available()
 
     // Check if more than two seconds have elapsed without entering
     // command mode. The escape characters must be part of the input stream but were
@@ -255,7 +266,7 @@ void serialReadStandardMode()
             escapeCharsReceived--;
 
             serialReceiveBuffer[serialRxHead++] = settings.escapeCharacter; // Push char to holding buffer
-            serialRxHead %= settings.serialReceiveBufferSize;               // Wrap as needed
+            serialRxHead %= serialRxBufferSize;               // Wrap as needed
         }
     }
 }
@@ -343,7 +354,7 @@ void serialWriteTask(void *e)
             int bytesToSend = availableTXBytes();
 
             // Break chunk if we're at the end of the buffer. We'll get it in the next pass.
-            if ((serialTxTail + bytesToSend) > settings.serialTransmitBufferSize)
+            if ((serialTxTail + bytesToSend) > serialTxBufferSize)
             {
                 if (settings.debugSerial == true)
                 {
@@ -351,26 +362,26 @@ void serialWriteTask(void *e)
                     systemPrintln("Wrapping tail");
                     systemPrintln();
                 }
-                bytesToSend = settings.serialTransmitBufferSize - serialTxTail;
+                bytesToSend = serialTxBufferSize - serialTxTail;
             }
 
             int bytesSent = 0;
 
             if (printEndpoint == PRINT_ENDPOINT_ALL)
             {
-                bytesSent = Serial.write(&serialTransmitBuffer[serialTxTail],
+                bytesSent = SerialBridge.write(&serialTransmitBuffer[serialTxTail],
                                          bytesToSend); // We care more about local bytesSent
                 bluetoothWrite(&serialTransmitBuffer[serialTxTail], bytesToSend);
             }
             else if (printEndpoint == PRINT_ENDPOINT_BLUETOOTH)
                 bytesSent = bluetoothWrite(&serialTransmitBuffer[serialTxTail], bytesToSend);
             else
-                bytesSent = Serial.write(&serialTransmitBuffer[serialTxTail], bytesToSend);
+                bytesSent = SerialBridge.write(&serialTransmitBuffer[serialTxTail], bytesToSend);
 
             // systemFlush(); // Prevent serial hardware from blocking more than this one write
 
             serialTxTail += bytesSent;
-            serialTxTail %= settings.serialTransmitBufferSize;
+            serialTxTail %= serialTxBufferSize;
 
             ledTxOff(); // Turn off LED
         }

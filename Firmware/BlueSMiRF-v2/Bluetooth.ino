@@ -1,8 +1,114 @@
+/*
+  Bluetooth radio control for esp32bt-bridge.
+
+  Radio types (settings.btType / AT-BluetoothType):
+    0 SPP          Classic Bluetooth Serial Port Profile (original ESP32 only)
+    1 BLE          Bluetooth Low Energy, Nordic UART Service
+    2 OFF
+    3 SPP + BLE    Both at once (original ESP32 only). Default on ESP32 boards, as in RTK Everywhere.
+
+  btActiveType is the type actually running this boot. It differs from settings.btType when:
+    * the chip has no Classic Bluetooth (ESP32-S3/C3/C6): SPP and SPP+BLE run as BLE
+    * SPP+BLE is selected but this unit is paired to another bridge (BluetoothPairedMac/Name) or is pairing: the
+      point-to-point link is Classic only, so BLE is not started
+
+  Link state:
+    BT_OFF -> bluetoothBegin() -> BT_NOTCONNECTED <-> BT_CONNECTED, BT_PAIRING during ATP / button pairing.
+  SPP and BLE callbacks only set btLinkEvent. bluetoothUpdate() (loop) applies the change, so renames, LED changes and
+  the forced exit from command mode all happen in one task.
+*/
+
 static volatile BTState bluetoothState = BT_OFF;
 
 #ifdef COMPILE_BT
-BTSerialInterface *bluetoothSerial = nullptr;
+#if BRIDGE_HAS_CLASSIC_BT
+BTClassicSerial *bluetoothSerialSpp = nullptr;
 #endif
+BTLESerial *bluetoothSerialBle = nullptr;
+
+volatile bool btLinkEvent = false;           // Set by SPP/BLE callbacks, handled by bluetoothUpdate()
+bool btSppMaster = false;                    // SPP link was opened by us to a paired unit (auto-reconnect)
+uint32_t btLastReconnectAttempt_ms = 0;      // Paired unit reconnect pacing
+volatile bool btPairingConfirmPending = false; // BT_PAIRING_CONFIRM_BUTTON: a host is waiting for the PAIR button
+volatile uint32_t btPairingConfirmStart_ms = 0;
+uint32_t bleDroppedBytes = 0;                // Dual mode: bytes a slow BLE client could not take in time
+const uint32_t btPairingConfirmTimeout_ms = 30000;
+const uint32_t btReconnectInterval_ms = 5000;
+#endif // COMPILE_BT
+
+//----------------------------------------
+// Radio type helpers
+//----------------------------------------
+
+const char *bluetoothTypeName(uint8_t type)
+{
+    switch (type)
+    {
+    case BLUETOOTH_RADIO_SPP:
+        return "SPP";
+    case BLUETOOTH_RADIO_BLE:
+        return "BLE";
+    case BLUETOOTH_RADIO_OFF:
+        return "Off";
+    case BLUETOOTH_RADIO_SPP_AND_BLE:
+        return "SPP+BLE";
+    }
+    return "Unknown";
+}
+
+bool btUsesSpp()
+{
+    return (btActiveType == BLUETOOTH_RADIO_SPP) || (btActiveType == BLUETOOTH_RADIO_SPP_AND_BLE);
+}
+
+bool btUsesBle()
+{
+    return (btActiveType == BLUETOOTH_RADIO_BLE) || (btActiveType == BLUETOOTH_RADIO_SPP_AND_BLE);
+}
+
+// Decide what runs this boot (see header)
+uint8_t bluetoothEffectiveType()
+{
+    uint8_t type = settings.btType;
+    if (type > BLUETOOTH_RADIO_MAX)
+        type = BLUETOOTH_RADIO_DEFAULT;
+
+#if !BRIDGE_HAS_CLASSIC_BT
+    if ((type == BLUETOOTH_RADIO_SPP) || (type == BLUETOOTH_RADIO_SPP_AND_BLE))
+    {
+        if (settings.debugBluetooth == true)
+            systemPrintf("Classic Bluetooth (SPP) does not exist on the %s. Using BLE.\r\n",
+                         bridge::chipName(board.chip));
+        type = BLUETOOTH_RADIO_BLE;
+    }
+#endif
+
+    if ((type == BLUETOOTH_RADIO_SPP_AND_BLE) &&
+        ((settings.btPairOnStartup == true) || deviceIsPairedMac() || deviceIsPairedName()))
+        type = BLUETOOTH_RADIO_SPP; // Bridge-to-bridge pairing is Classic only
+
+    return type;
+}
+
+// Without PSRAM, keep the Bluetooth buffers small enough for internal RAM
+uint16_t bluetoothBufferSize(uint16_t requested, uint16_t noPsramLimit)
+{
+    if (ESP.getPsramSize() == 0 && requested > noPsramLimit)
+        return noPsramLimit;
+    return requested;
+}
+
+#ifdef COMPILE_BT
+// BLE connect/disconnect (Bluetooth host task)
+static void bleConnectCallback(bool connected)
+{
+    btLinkEvent = true;
+}
+#endif
+
+//----------------------------------------
+// Start up
+//----------------------------------------
 
 // Determine if we are waiting for an incoming connection or initiating a paired connection
 void bluetoothBegin()
@@ -10,52 +116,61 @@ void bluetoothBegin()
 #ifdef COMPILE_BT
     ledState = LED_BLUETOOTH_STARTING;
 
-    if (bluetoothSerial == nullptr)
+    btActiveType = bluetoothEffectiveType();
+    if (btActiveType == BLUETOOTH_RADIO_OFF)
     {
-        // Create object
-        // Select Bluetooth setup
-        if (settings.btType == BLUETOOTH_RADIO_OFF)
-            return;
-        else if (settings.btType == BLUETOOTH_RADIO_SPP)
-            bluetoothSerial = new BTClassicSerial();
-        else if (settings.btType == BLUETOOTH_RADIO_BLE)
-            bluetoothSerial = new BTLESerial();
-        else
-            systemPrintln("Error: Unknown Bluetooth setting");
+        bluetoothState = BT_OFF;
+        ledState = LED_OFF;
+        if (settings.debugBluetooth == true)
+            systemPrintln("Bluetooth is off (AT-BluetoothType=2)");
+        return;
     }
+
+    // Create objects
+#if BRIDGE_HAS_CLASSIC_BT
+    if (btUsesSpp() && (bluetoothSerialSpp == nullptr))
+        bluetoothSerialSpp = new BTClassicSerial();
+#endif
+    if (btUsesBle() && (bluetoothSerialBle == nullptr))
+        bluetoothSerialBle = new BTLESerial();
 
     if (strlen(settings.btNickname) == 0)
     {
-        // Default to 'BlueSMiRF-BC61'
+        // Default to 'BlueSMiRF-BC61' (board prefix + last two bytes of the Bluetooth MAC)
         snprintf(settings.btNickname, sizeof(settings.btNickname), "%s-%02X%02X", platformPrefix, btMACAddress[4],
                  btMACAddress[5]);
     }
 
-    char bluetoothTypeString[10] = "";
-    if (settings.btType == BLUETOOTH_RADIO_BLE)
-        strcpy(bluetoothTypeString, "-BLE");
+    // BLE-only units keep the '-BLE' suffix of the original firmware. SPP+BLE uses one name for both.
+    const char *bluetoothTypeString = (btActiveType == BLUETOOTH_RADIO_BLE) ? "-BLE" : "";
 
     snprintf(broadcastName, sizeof(broadcastName), "%s%s", settings.btNickname, bluetoothTypeString);
 
+    // broadcastName already carries the "-BLE" suffix (if any). Previously this produced 'BlueSMiRF-50AF-BLE-BLE-Paired'.
     // https://stackoverflow.com/questions/51534284/how-to-circumvent-format-truncation-warning-in-gcc
-    snprintf(broadcastNamePaired, sizeof(broadcastNamePaired), "%s%s-Paired", broadcastName, bluetoothTypeString) < 0
-        ? snprintfAbort()
-        : (void)0;
-    snprintf(broadcastNameConnected, sizeof(broadcastNameConnected), "%s%s-Connected", broadcastName,
-             bluetoothTypeString) < 0
+    snprintf(broadcastNamePaired, sizeof(broadcastNamePaired), "%s-Paired", broadcastName) < 0 ? snprintfAbort()
+                                                                                                : (void)0;
+    snprintf(broadcastNameConnected, sizeof(broadcastNameConnected), "%s-Connected", broadcastName) < 0
         ? snprintfAbort()
         : (void)0; // BlueSMiRF-50AF-Connected
 
     if (settings.debugBluetooth == true)
     {
+        systemPrintf("Bluetooth type: %s (setting %d)\r\n", bluetoothTypeName(btActiveType), settings.btType);
         systemPrintf("Broadcast name: %s\r\n", broadcastName);
         systemPrintf("settings.btRxSize: %d\r\n", settings.btRxSize);
         systemPrintf("settings.btTxSize: %d\r\n", settings.btTxSize);
     }
 
+#if BRIDGE_HAS_CLASSIC_BT
+    if (btUsesSpp())
+        bluetoothSppSecurityBeforeBegin(); // SSP capabilities must be set before begin()
+#endif
+
     // Start BT
     bluetoothStartRadio();
 
+#if BRIDGE_HAS_CLASSIC_BT
     // Check for pairing/discovery work around flag
     if (settings.btPairOnStartup == true)
     {
@@ -78,7 +193,7 @@ void bluetoothBegin()
     }
 
     // If this device has been paired (with a valid MAC), attempt to connect to mate's MAC
-    else if (deviceIsPairedMac() == true && settings.btType == BLUETOOTH_RADIO_SPP)
+    else if (deviceIsPairedMac() == true && btActiveType == BLUETOOTH_RADIO_SPP)
     {
         // Attempt to connect to remote device
         if (connectToDeviceMac(settings.btPairedMac, settings.btConnectRetries) == true)
@@ -96,8 +211,8 @@ void bluetoothBegin()
 
         // If we fail to connect, fall through and start general Bluetooth
     }
-    // If this device has been paired (with a valid MAC), attempt to connect to mate's MAC
-    else if (deviceIsPairedName() == true && settings.btType == BLUETOOTH_RADIO_SPP)
+    // If this device has been paired (with a valid name), attempt to connect to mate's name
+    else if (deviceIsPairedName() == true && btActiveType == BLUETOOTH_RADIO_SPP)
     {
         // Attempt to connect to remote device
         if (connectToDeviceName(settings.btPairedName, settings.btConnectRetries) == true)
@@ -115,6 +230,7 @@ void bluetoothBegin()
 
         // If we fail to connect, fall through and start general Bluetooth
     }
+#endif // BRIDGE_HAS_CLASSIC_BT
 
     // Start BT in passive mode
     if (bluetoothSetBroadcastName(broadcastName) == false)
@@ -123,26 +239,10 @@ void bluetoothBegin()
         return;
     }
 
-    // Set PIN so we can connect to older BT devices, but not require a PIN for modern device pairing
-    // Only configure classic Bluetooth security params when SPP is active
-    //-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-
-    if (settings.btType == BLUETOOTH_RADIO_SPP)
-    {
-        esp_bt_sp_param_t param_type = ESP_BT_SP_IOCAP_MODE;
-
-        esp_bt_io_cap_t iocap = ESP_BT_IO_CAP_NONE; // Requires pin 1234 on old BT dongle, No prompt on new BT dongle
-
-        esp_bt_gap_set_security_param(param_type, &iocap, sizeof(uint8_t));
-
-        esp_bt_pin_type_t pin_type = ESP_BT_PIN_TYPE_FIXED;
-        esp_bt_pin_code_t pin_code;
-        pin_code[0] = settings.btPin[0];
-        pin_code[1] = settings.btPin[1];
-        pin_code[2] = settings.btPin[2];
-        pin_code[3] = settings.btPin[3];
-        esp_bt_gap_set_pin(pin_type, 4, pin_code);
-    }
-    //-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-
+#if BRIDGE_HAS_CLASSIC_BT
+    if (btUsesSpp())
+        bluetoothSppSecurityAfterBegin();
+#endif
 
     bluetoothStartTasks();
 
@@ -154,16 +254,83 @@ void bluetoothBegin()
 #endif
 }
 
+#if defined(COMPILE_BT) && BRIDGE_HAS_CLASSIC_BT
+
+// Called from the Bluetooth task when a host asks to confirm a 6-digit pairing code (BT_PAIRING_CONFIRM_BUTTON)
+void btConfirmRequestCallback(uint32_t numVal)
+{
+    btPairingConfirmStart_ms = millis();
+    btPairingConfirmPending = true;
+    systemPrintf("\r\nBluetooth pairing code: %06lu. Press the PAIR button within %d seconds to accept.\r\n",
+                 (unsigned long)numVal, btPairingConfirmTimeout_ms / 1000);
+}
+
+void btAuthCompleteCallback(boolean success)
+{
+    btPairingConfirmPending = false;
+    if (settings.debugBluetooth == true || settings.btPairingMode == BT_PAIRING_CONFIRM_BUTTON)
+        systemPrintln(success ? "Bluetooth pairing complete" : "Bluetooth pairing failed");
+}
+
+// Answer a pending pairing confirmation (PAIR button or timeout)
+void bluetoothPairingConfirm(bool accept)
+{
+    if (btPairingConfirmPending == false || bluetoothSerialSpp == nullptr)
+        return;
+    btPairingConfirmPending = false;
+    bluetoothSerialSpp->confirmReply(accept);
+    systemPrintln(accept ? "Pairing accepted" : "Pairing rejected");
+}
+
+// SSP I/O capabilities, applied by _init_bt() inside begin()
+void bluetoothSppSecurityBeforeBegin()
+{
+    if (settings.btPairingMode == BT_PAIRING_CONFIRM_BUTTON)
+    {
+        // DisplayYesNo: the host shows a code, we print it and wait for the PAIR button
+        bluetoothSerialSpp->enableSSP(true, true);
+        bluetoothSerialSpp->onConfirmRequest(btConfirmRequestCallback);
+    }
+    else
+    {
+        // NoInputNoOutput: Secure Simple Pairing "Just Works", no prompt on modern hosts (as before)
+        bluetoothSerialSpp->enableSSP(false, false);
+    }
+    bluetoothSerialSpp->onAuthComplete(btAuthCompleteCallback);
+}
+
+// Legacy PIN for hosts older than Bluetooth 2.1 (no SSP). Modern hosts never ask for it.
+void bluetoothSppSecurityAfterBegin()
+{
+    if (settings.btPairingMode == BT_PAIRING_JUST_WORKS)
+    {
+        esp_bt_sp_param_t param_type = ESP_BT_SP_IOCAP_MODE;
+        esp_bt_io_cap_t iocap = ESP_BT_IO_CAP_NONE; // Requires pin 1234 on old BT dongle, No prompt on new BT dongle
+        esp_bt_gap_set_security_param(param_type, &iocap, sizeof(uint8_t));
+    }
+
+    uint8_t pinLength = strnlen(settings.btPin, sizeof(settings.btPin) - 1);
+    if (pinLength > 0)
+    {
+        esp_bt_pin_code_t pin_code;
+        memcpy(pin_code, settings.btPin, pinLength);
+        esp_bt_gap_set_pin(ESP_BT_PIN_TYPE_FIXED, pinLength, pin_code);
+    }
+}
+
+#endif // COMPILE_BT && BRIDGE_HAS_CLASSIC_BT
+
 // Change the name that is being broadcast over Bluetooth
 bool bluetoothSetBroadcastName(char *castName)
 {
+#ifdef COMPILE_BT
     // at-bluetoothnickname=MyReallyLongNameToBreakTheFirmware
     // at-bluetoothnickname=MyReallyLongNameToBreakTheFir
     // at-bluetoothtype=1
     // at-bluetoothtype=0
 
     // For SPP, if a name is more than 32 characters, it will revert to "ESP32"
-    // For BleSerial, if a name is more than 29 characters, device will reset
+    // For BLE, the advertised name is limited by the 31 byte scan response
     // Shorten if needed.
     if (strlen(castName) > 29)
     {
@@ -178,46 +345,41 @@ bool bluetoothSetBroadcastName(char *castName)
             systemPrintf("Truncated castName: %s\r\n", castName);
     }
 
-    // To change the name during SPP, we do a new begin()
-    if (settings.btType == BLUETOOTH_RADIO_SPP)
+    bool response = false;
+
+#if BRIDGE_HAS_CLASSIC_BT
+    if (btUsesSpp() && (bluetoothSerialSpp != nullptr))
     {
-        // localName, isMaster, rxBufferSize, txBufferSize)
-        bool response = bluetoothSerial->begin(castName, false, settings.btRxSize, settings.btTxSize);
-
-        if (response == true)
+        if (bluetoothSerialSpp->isReady(false, 0) == false)
         {
-            if (settings.debugBluetooth == true)
-            {
-                systemPrint("Bluetooth broadcast name set to: ");
-                systemPrintln(castName);
-            }
-
-            return (true);
+            // Stack was stopped (pairing flows call end()): start it again as a server with the new name
+            response = bluetoothSerialSpp->begin(castName, false, btActiveType == BLUETOOTH_RADIO_SPP,
+                                                 bluetoothBufferSize(settings.btRxSize, 4096),
+                                                 bluetoothBufferSize(settings.btTxSize, 512));
+            if (response == true)
+                bluetoothSppSecurityAfterBegin();
         }
         else
-        {
-            if (settings.debugBluetooth == true)
-                systemPrintln("Bluetooth SPP name change failed");
-        }
-    }
+            response = bluetoothSerialSpp->setName(castName);
 
-    // To change the name during BLE, we use esp_ble_gap_set_device_name
-    else if (settings.btType == BLUETOOTH_RADIO_BLE)
+        if (response == false && settings.debugBluetooth == true)
+            systemPrintln("Bluetooth SPP name change failed");
+    }
+#endif
+
+    if (btUsesBle() && (bluetoothSerialBle != nullptr))
+        response = bluetoothSerialBle->setName(castName) || response;
+
+    if (response == true && settings.debugBluetooth == true)
     {
-        esp_err_t response = esp_ble_gap_set_device_name(castName);
-
-        if (response == ESP_OK)
-        {
-            if (settings.debugBluetooth)
-            {
-                systemPrint("Bluetooth broadcasting as: ");
-                systemPrintln(castName);
-            }
-            return (true);
-        }
+        systemPrint("Bluetooth broadcasting as: ");
+        systemPrintln(castName);
     }
 
+    return (response);
+#else
     return (false);
+#endif
 }
 
 // Start the bluetooth stack
@@ -228,12 +390,12 @@ void bluetoothStartRadio()
 
 void bluetoothStartRadio(char *castName)
 {
+#ifdef COMPILE_BT
     // For both SPP and BLE, we use begin
     // but BLE cannot be begin() multiple times
     if (bluetoothState == BT_OFF)
     {
         // For SPP, if a name is more than 32 characters, it will revert to "ESP32"
-        // For BleSerial, if a name is more than 29 characters, device will reset
         // Shorten if needed.
         if (strlen(castName) > 29)
         {
@@ -248,8 +410,25 @@ void bluetoothStartRadio(char *castName)
                 systemPrintf("Truncated castName: %s\r\n", castName);
         }
 
-        // localName, isMaster, rxBufferSize, txBufferSize)
-        bool response = bluetoothSerial->begin(castName, false, settings.btRxSize, settings.btTxSize);
+        bool response = true;
+
+#if BRIDGE_HAS_CLASSIC_BT
+        if (btUsesSpp())
+        {
+            // localName, isMaster, disableBLE (free BLE memory in SPP-only mode), rxQueueSize, txQueueSize
+            response &= bluetoothSerialSpp->begin(castName, false, btActiveType == BLUETOOTH_RADIO_SPP,
+                                                  bluetoothBufferSize(settings.btRxSize, 4096),
+                                                  bluetoothBufferSize(settings.btTxSize, 512));
+        }
+#endif
+
+        if (btUsesBle())
+        {
+            bluetoothSerialBle->setWriteTimeout(settings.bleWriteTimeoutMs);
+            bluetoothSerialBle->setConnectCallback(bleConnectCallback);
+            response &= bluetoothSerialBle->begin(castName, false, false, bluetoothBufferSize(settings.btRxSize, 4096),
+                                                  bluetoothBufferSize(settings.btTxSize, 8192));
+        }
 
         if (response == true)
         {
@@ -258,7 +437,10 @@ void bluetoothStartRadio(char *castName)
 
             bluetoothState = BT_NOTCONNECTED;
         }
+        else
+            systemPrintln("An error occurred starting Bluetooth");
     }
+#endif
 }
 
 // A throw-away function for snprintf warning suppression
@@ -273,8 +455,15 @@ void snprintfAbort()
 void bluetoothStartTasks()
 {
 #ifdef COMPILE_BT
-    bluetoothSerial->register_callback(bluetoothCallback); // Controls Bluetooth state machine
-    bluetoothSerial->setTimeout(settings.btTimeout);
+#if BRIDGE_HAS_CLASSIC_BT
+    if (bluetoothSerialSpp != nullptr)
+    {
+        bluetoothSerialSpp->register_callback(bluetoothCallback); // Controls Bluetooth state machine
+        bluetoothSerialSpp->setTimeout(settings.btTimeout);
+    }
+#endif
+    if (bluetoothSerialBle != nullptr)
+        bluetoothSerialBle->setTimeout(settings.btTimeout);
 
     // Reads data from Bluetooth and sends to serialTransmitBuffer
     if (btReadTaskHandle == nullptr)
@@ -284,7 +473,7 @@ void bluetoothStartTasks()
                                 nullptr,                     // Task input parameter
                                 settings.btReadTaskPriority, // Priority
                                 &btReadTaskHandle,           // Task handle
-                                settings.btReadTaskCore);    // Core where task should run, 0=core, 1=Arduino
+                                taskCore(settings.btReadTaskCore)); // Core where task should run
 
     if (btWriteTaskHandle == nullptr)
         xTaskCreatePinnedToCore(btWriteTask,                  // Function to call
@@ -293,15 +482,16 @@ void bluetoothStartTasks()
                                 nullptr,                      // Task input parameter
                                 settings.btWriteTaskPriority, // Priority
                                 &btWriteTaskHandle,           // Task handle
-                                settings.btWriteTaskCore);    // Core where task should run, 0=core, 1=Arduino
+                                taskCore(settings.btWriteTaskCore)); // Core where task should run
 #endif
 }
+
+#if defined(COMPILE_BT) && BRIDGE_HAS_CLASSIC_BT
 
 // Attempt to connect to a given MAC
 // Returns true if successful
 bool connectToDeviceMac(uint8_t *macAddress, int maxTries)
 {
-#ifdef COMPILE_BT
     if (settings.debugBluetooth == true)
         systemPrintf("Connecting to MAC: %s", stringMac(macAddress));
 
@@ -312,10 +502,11 @@ bool connectToDeviceMac(uint8_t *macAddress, int maxTries)
         if (settings.debugBluetooth == true)
             systemPrintf("Try #%d\r\n", x + 1);
 
-        bluetoothSerial->end();
+        bluetoothSerialSpp->end();
 
         // Start BT in master mode with the name '-Paired'
-        if (bluetoothSerial->begin(broadcastNamePaired, true, settings.btRxSize, settings.btTxSize) == false)
+        if (bluetoothSerialSpp->begin(broadcastNamePaired, true, true, bluetoothBufferSize(settings.btRxSize, 4096),
+                                      bluetoothBufferSize(settings.btTxSize, 512)) == false)
         {
             systemPrintln("An error occurred initializing Bluetooth in master mode");
             return (false);
@@ -328,12 +519,13 @@ bool connectToDeviceMac(uint8_t *macAddress, int maxTries)
         delay(250);
 
         // remoteAddress, channel, sec_mask, role, connectTimeout
-        if (bluetoothSerial->connect(macAddress, 0, (ESP_SPP_SEC_ENCRYPT | ESP_SPP_SEC_AUTHENTICATE),
-                                     ESP_SPP_ROLE_MASTER, settings.btConnectTimeoutMs) == true)
+        if (bluetoothSerialSpp->connect(macAddress, 0, (ESP_SPP_SEC_ENCRYPT | ESP_SPP_SEC_AUTHENTICATE),
+                                        ESP_SPP_ROLE_MASTER, settings.btConnectTimeoutMs) == true)
         {
             if (settings.debugBluetooth == true)
                 systemPrintln("Connected!");
 
+            btSppMaster = true;
             bluetoothState = BT_CONNECTED;
             return (true);
         }
@@ -342,20 +534,15 @@ bool connectToDeviceMac(uint8_t *macAddress, int maxTries)
     if (settings.debugBluetooth == true)
         systemPrintln("Failed to connect to paired device.");
 
-    bluetoothSerial->end(); // Release all resources
+    bluetoothSerialSpp->end(); // Release all resources
 
     return (false);
-#else  // COMPILE_BT
-    systemPrintln("Bluetooth not compiled.");
-    return (false);
-#endif // COMPILE_BT
 }
 
 // Attempt to connect to a given radio Name
 // Returns true if successful
 bool connectToDeviceName(char *deviceName, int maxTries)
 {
-#ifdef COMPILE_BT
     if (settings.debugBluetooth == true)
         systemPrintf("Connecting to name: %s", deviceName);
 
@@ -366,10 +553,11 @@ bool connectToDeviceName(char *deviceName, int maxTries)
         if (settings.debugBluetooth == true)
             systemPrintf("Try #%d\r\n", x + 1);
 
-        bluetoothSerial->end();
+        bluetoothSerialSpp->end();
 
         // Start BT in master mode with the name '-Paired'
-        if (bluetoothSerial->begin(broadcastNamePaired, true, settings.btRxSize, settings.btTxSize) == false)
+        if (bluetoothSerialSpp->begin(broadcastNamePaired, true, true, bluetoothBufferSize(settings.btRxSize, 4096),
+                                      bluetoothBufferSize(settings.btTxSize, 512)) == false)
         {
             systemPrintln("An error occurred initializing Bluetooth in master mode");
             return (false);
@@ -382,10 +570,11 @@ bool connectToDeviceName(char *deviceName, int maxTries)
         delay(250);
 
         // remoteName, scanTimeoutMs
-        if (bluetoothSerial->connect(deviceName, settings.btConnectTimeoutMs) == true)
+        if (bluetoothSerialSpp->connect(String(deviceName), settings.btConnectTimeoutMs) == true)
         {
             if (settings.debugBluetooth == true)
                 systemPrintln("Connected!");
+            btSppMaster = true;
             return (true);
         }
     }
@@ -393,51 +582,108 @@ bool connectToDeviceName(char *deviceName, int maxTries)
     if (settings.debugBluetooth == true)
         systemPrintln("Failed to connect to paired device.");
 
-    bluetoothSerial->end(); // Release all resources
+    bluetoothSerialSpp->end(); // Release all resources
 
     return (false);
-#else  // COMPILE_BT
-    systemPrintln("Bluetooth not compiled.");
-    return (false);
-#endif // COMPILE_BT
 }
 
-#ifdef COMPILE_BT
-
-// Call back for when BT connection event happens (connected/disconnect)
-// Used for updating the bluetoothState state machine
+// Call back for SPP events (Bluetooth task). Connect/disconnect handling runs in bluetoothUpdate().
 void bluetoothCallback(esp_spp_cb_event_t event, esp_spp_cb_param_t *param)
 {
-    if (event == ESP_SPP_SRV_OPEN_EVT)
+    if ((event == ESP_SPP_SRV_OPEN_EVT) || (event == ESP_SPP_OPEN_EVT) || (event == ESP_SPP_CLOSE_EVT))
+        btLinkEvent = true;
+}
+
+#else // !(COMPILE_BT && BRIDGE_HAS_CLASSIC_BT)
+
+bool connectToDeviceMac(uint8_t *macAddress, int maxTries)
+{
+    systemPrintln("Classic Bluetooth not available.");
+    return (false);
+}
+
+bool connectToDeviceName(char *deviceName, int maxTries)
+{
+    systemPrintln("Classic Bluetooth not available.");
+    return (false);
+}
+
+#endif // COMPILE_BT && BRIDGE_HAS_CLASSIC_BT
+
+//----------------------------------------
+// Link state
+//----------------------------------------
+
+bool bluetoothSppConnected()
+{
+#if defined(COMPILE_BT) && BRIDGE_HAS_CLASSIC_BT
+    return (bluetoothSerialSpp != nullptr) && btUsesSpp() && bluetoothSerialSpp->connected();
+#else
+    return (false);
+#endif
+}
+
+bool bluetoothBleConnected()
+{
+#ifdef COMPILE_BT
+    return (bluetoothSerialBle != nullptr) && btUsesBle() && bluetoothSerialBle->connected();
+#else
+    return (false);
+#endif
+}
+
+// Apply connect/disconnect events and keep paired links up. Called from loop().
+void bluetoothUpdate()
+{
+#ifdef COMPILE_BT
+#if BRIDGE_HAS_CLASSIC_BT
+    // Pairing code not confirmed in time
+    if (btPairingConfirmPending && (millis() - btPairingConfirmStart_ms > btPairingConfirmTimeout_ms))
+        bluetoothPairingConfirm(false);
+#endif
+
+    if ((bluetoothState != BT_NOTCONNECTED) && (bluetoothState != BT_CONNECTED))
+        return; // Off or pairing
+
+    static uint32_t lastCheck = 0;
+    if ((btLinkEvent == false) && (millis() - lastCheck < 100))
+        return;
+    btLinkEvent = false;
+    lastCheck = millis();
+
+    bool sppLinked = bluetoothSppConnected();
+    bool bleLinked = bluetoothBleConnected();
+    bool linked = sppLinked || bleLinked;
+
+    if ((bluetoothState == BT_NOTCONNECTED) && linked)
     {
         if (settings.debugBluetooth)
-            systemPrintln("BT client Connected");
+            systemPrintf("BT client connected (%s%s%s)\r\n", sppLinked ? "SPP" : "",
+                         (sppLinked && bleLinked) ? "+" : "", bleLinked ? "BLE" : "");
 
-        // Do not rename BLE radio during connect
-        if (settings.btType == BLUETOOTH_RADIO_SPP)
+        // SPP-only units rename to *-Connected (BlueSMiRF behavior). Not in dual mode: BLE shares the name.
+        if ((btActiveType == BLUETOOTH_RADIO_SPP) && (btSppMaster == false))
         {
-            // Rename the device to *-Connected
             if (bluetoothSetBroadcastName(broadcastNameConnected) == false)
-            {
                 systemPrintln("An error occurred renaming Bluetooth");
-                return;
-            }
         }
 
         bluetoothState = BT_CONNECTED;
-        ledState = LED_CONNECTED;
+        if (ledState != LED_CONFIG)
+            ledState = LED_CONNECTED;
+        else
+            oldLedState = LED_CONNECTED; // Restore to connected when command mode ends
     }
-
-    if (event == ESP_SPP_CLOSE_EVT)
+    else if ((bluetoothState == BT_CONNECTED) && !linked)
     {
         if (settings.debugBluetooth)
             systemPrintln("BT client disconnected");
 
         // Rename the device to default broadcast name
-        if (bluetoothSetBroadcastName(broadcastName) == false)
+        if (btActiveType == BLUETOOTH_RADIO_SPP)
         {
-            systemPrintln("An error occurred renaming Bluetooth");
-            return;
+            if (bluetoothSetBroadcastName(broadcastName) == false)
+                systemPrintln("An error occurred renaming Bluetooth");
         }
 
         btPrintEcho = false;
@@ -446,49 +692,57 @@ void bluetoothCallback(esp_spp_cb_event_t event, esp_spp_cb_param_t *param)
 
         bluetoothState = BT_NOTCONNECTED;
         ledState = LED_NOTCONNECTED;
+        btLastReconnectAttempt_ms = millis();
     }
-}
 
-// Check if Bluetooth is connected (used especially for BLE where callbacks were removed in BleSerial v2)
-void bluetoothUpdate()
-{
-    if (bluetoothState == BT_OFF || bluetoothSerial == nullptr)
-        return;
-
-    static uint32_t lastCheck = 0;
-    if (millis() - lastCheck > 100)
+#if BRIDGE_HAS_CLASSIC_BT
+    // A unit paired to another bridge reconnects on its own when the link drops
+    if (btSppMaster && (bluetoothState == BT_NOTCONNECTED) && deviceIsPairedMac() &&
+        (millis() - btLastReconnectAttempt_ms > btReconnectInterval_ms))
     {
-        lastCheck = millis();
-
-        // For BLE, we poll connected() since BLE callbacks are not available in BleSerial v2
-        if (settings.btType == BLUETOOTH_RADIO_BLE)
-        {
-            bool isConn = bluetoothSerial->connected();
-            if ((bluetoothState == BT_NOTCONNECTED) && isConn)
-            {
-                if (settings.debugBluetooth)
-                    systemPrintln("BLE client Connected");
-
-                bluetoothState = BT_CONNECTED;
-                ledState = LED_CONNECTED;
-            }
-            else if ((bluetoothState == BT_CONNECTED) && !isConn)
-            {
-                if (settings.debugBluetooth)
-                    systemPrintln("BLE client disconnected");
-
-                btPrintEcho = false;
-                btPrintEchoExit = true; // Force exit command mode
-                printEndpoint = PRINT_ENDPOINT_SERIAL;
-
-                bluetoothState = BT_NOTCONNECTED;
-                ledState = LED_NOTCONNECTED;
-            }
-        }
+        if (settings.debugBluetooth)
+            systemPrintln("Reconnecting to paired device");
+        ledState = LED_CONNECTING;
+        bool connected = bluetoothSerialSpp->connect(settings.btPairedMac, 0,
+                                                     (ESP_SPP_SEC_ENCRYPT | ESP_SPP_SEC_AUTHENTICATE),
+                                                     ESP_SPP_ROLE_MASTER, settings.btConnectTimeoutMs);
+        btLastReconnectAttempt_ms = millis();
+        if (connected == false)
+            ledState = LED_NOTCONNECTED;
+        btLinkEvent = true; // Re-evaluate state now
     }
+#endif
+#endif // COMPILE_BT
 }
 
-#endif // COMPILE_BT
+// ATH: drop all Bluetooth clients
+void bluetoothDisconnectAll()
+{
+#ifdef COMPILE_BT
+#if BRIDGE_HAS_CLASSIC_BT
+    if (bluetoothSppConnected())
+        bluetoothSerialSpp->disconnect();
+#endif
+    if (bluetoothBleConnected())
+        bluetoothSerialBle->disconnect();
+    btLinkEvent = true;
+#endif
+}
+
+// ATK: forget all bonded (paired) hosts. Classic bonds are stored by Bluedroid in NVS.
+void bluetoothForgetPairings()
+{
+#if defined(COMPILE_BT) && BRIDGE_HAS_CLASSIC_BT
+    if (btUsesSpp() && (bluetoothSerialSpp != nullptr))
+    {
+        int count = bluetoothSerialSpp->getNumberOfBondedDevices();
+        bluetoothSerialSpp->deleteAllBondedDevices();
+        systemPrintf("Removed %d bonded Bluetooth device(s)\r\n", count);
+        return;
+    }
+#endif
+    systemPrintln("No Classic Bluetooth bonds (BLE uses no bonding)");
+}
 
 // This function stops BT so that it can be restarted later
 // It also releases as much system resources as possible so that WiFi/caster is more stable
@@ -497,13 +751,7 @@ void bluetoothStop()
 #ifdef COMPILE_BT
     if (bluetoothState == BT_NOTCONNECTED || bluetoothState == BT_CONNECTED)
     {
-        bluetoothSerial->register_callback(nullptr);
-        bluetoothSerial->flush();      // Complete any transfers
-        bluetoothSerial->disconnect(); // Drop any clients
-        bluetoothSerial->end();        // bluetoothSerial->end() will release significant RAM (~100k!) but a
-                                       // bluetoothSerial->start will crash.
-
-        // Stop tasks
+        // Stop tasks first so nothing writes to a stopped transport
         if (btReadTaskHandle != nullptr)
         {
             vTaskDelete(btReadTaskHandle);
@@ -514,6 +762,21 @@ void bluetoothStop()
             vTaskDelete(btWriteTaskHandle);
             btWriteTaskHandle = nullptr;
         }
+
+        if (bluetoothSerialBle != nullptr)
+        {
+            bluetoothSerialBle->flush();
+            bluetoothSerialBle->end(); // Drops the client, stops advertising
+        }
+#if BRIDGE_HAS_CLASSIC_BT
+        if (bluetoothSerialSpp != nullptr)
+        {
+            bluetoothSerialSpp->register_callback(nullptr);
+            bluetoothSerialSpp->flush();      // Complete any transfers
+            bluetoothSerialSpp->disconnect(); // Drop any clients
+            bluetoothSerialSpp->end();        // Releases significant RAM
+        }
+#endif
 
         if (settings.debugBluetooth)
             systemPrintln("Bluetooth turned off");
@@ -534,69 +797,171 @@ byte bluetoothGetState()
 #endif // COMPILE_BT
 }
 
+//----------------------------------------
+// Data path. BLE gets read priority (as in RTK Everywhere); writes go to every connected transport.
+//----------------------------------------
+
 // Read data from the Bluetooth device
 int bluetoothRead(uint8_t *buffer, int length)
 {
 #ifdef COMPILE_BT
-    return bluetoothSerial->readBytes(buffer, length);
-#else  // COMPILE_BT
-    return 0;
+    if ((bluetoothSerialBle != nullptr) && (bluetoothSerialBle->available() > 0))
+        return bluetoothSerialBle->readBytes(buffer, length);
+#if BRIDGE_HAS_CLASSIC_BT
+    if (bluetoothSerialSpp != nullptr && btUsesSpp())
+        return bluetoothSerialSpp->readBytes(buffer, length);
+#endif
 #endif // COMPILE_BT
+    return 0;
 }
 
 // Read data from the Bluetooth device
 uint8_t bluetoothRead()
 {
 #ifdef COMPILE_BT
-    return bluetoothSerial->read();
-#else  // COMPILE_BT
-    return 0;
+    if ((bluetoothSerialBle != nullptr) && (bluetoothSerialBle->available() > 0))
+        return bluetoothSerialBle->read();
+#if BRIDGE_HAS_CLASSIC_BT
+    if (bluetoothSerialSpp != nullptr && btUsesSpp())
+        return bluetoothSerialSpp->read();
+#endif
 #endif // COMPILE_BT
+    return 0;
 }
 
 // Determine if data is available
 bool bluetoothDataAvailable()
 {
 #ifdef COMPILE_BT
-    return bluetoothSerial->available();
-#else  // COMPILE_BT
-    return false;
+    if ((bluetoothSerialBle != nullptr) && (bluetoothSerialBle->available() > 0))
+        return (true);
+#if BRIDGE_HAS_CLASSIC_BT
+    if ((bluetoothSerialSpp != nullptr) && btUsesSpp() && (bluetoothSerialSpp->available() > 0))
+        return (true);
+#endif
 #endif // COMPILE_BT
+    return false;
 }
 
 // Write data to the Bluetooth device
+// Single transport: every byte is delivered while the link is up (the call waits for the radio, which backs up
+// the serial buffers and, with flow control, RTS). Dual: SPP gets every byte; a BLE client that cannot keep up within
+// bleWriteTimeoutMs loses the excess (counted in bleDroppedBytes) so it cannot stall the SPP client.
 int bluetoothWrite(const uint8_t *buffer, int length)
 {
 #ifdef COMPILE_BT
     // BLE write does not handle 0 length requests correctly
-    if (length > 0)
-        return bluetoothSerial->write(buffer, length);
-    else
+    if (length <= 0)
         return 0;
-#else  // COMPILE_BT
-    return 0;
+
+    bool sppLinked = bluetoothSppConnected();
+    bool bleLinked = bluetoothBleConnected();
+
+    if (btActiveType == BLUETOOTH_RADIO_SPP_AND_BLE)
+    {
+        int written = 0;
+#if BRIDGE_HAS_CLASSIC_BT
+        if (sppLinked)
+            written = bluetoothWriteAll(bluetoothSerialSpp, buffer, length);
+#endif
+        if (bleLinked)
+        {
+            int bleWritten = bluetoothSerialBle->write(buffer, length);
+            if (bleWritten < length)
+                bleDroppedBytes += length - bleWritten;
+            if (bleWritten > written)
+                written = bleWritten;
+        }
+        return written;
+    }
+
+#if BRIDGE_HAS_CLASSIC_BT
+    if (sppLinked)
+        return bluetoothWriteAll(bluetoothSerialSpp, buffer, length);
+#endif
+    if (bleLinked)
+        return bluetoothWriteAll(bluetoothSerialBle, buffer, length);
 #endif // COMPILE_BT
+    return 0;
 }
+
+#ifdef COMPILE_BT
+// Keep writing until everything is queued or the link drops
+int bluetoothWriteAll(BTSerialInterface *link, const uint8_t *buffer, int length)
+{
+    int sent = 0;
+    while ((sent < length) && link->connected())
+    {
+        size_t written = link->write(&buffer[sent], length - sent);
+        if (written == 0)
+            vTaskDelay(1); // Transport waited and timed out, try again while the link is up
+        sent += written;
+    }
+    return sent;
+}
+#endif
 
 // Write data to the Bluetooth device
 int bluetoothWrite(uint8_t value)
 {
-#ifdef COMPILE_BT
-    return bluetoothSerial->write(value);
-#else  // COMPILE_BT
-    return 0;
-#endif // COMPILE_BT
+    return bluetoothWrite(&value, 1);
 }
 
 // Flush Bluetooth device
 void bluetoothFlush()
 {
 #ifdef COMPILE_BT
-    bluetoothSerial->flush();
-#else  // COMPILE_BT
-    return;
+    if (bluetoothSerialBle != nullptr && btUsesBle())
+        bluetoothSerialBle->flush();
+#if BRIDGE_HAS_CLASSIC_BT
+    if (bluetoothSerialSpp != nullptr && btUsesSpp())
+        bluetoothSerialSpp->flush();
+#endif
 #endif // COMPILE_BT
 }
+
+//----------------------------------------
+// Status (ATI)
+//----------------------------------------
+
+void bluetoothPrintStatus()
+{
+    systemPrintf("Bluetooth: %s (AT-BluetoothType=%d", bluetoothTypeName(btActiveType), settings.btType);
+    if (btActiveType != settings.btType)
+        systemPrint(", adjusted for this chip/pairing");
+    systemPrintln(")");
+#ifdef COMPILE_BT
+    if (btActiveType == BLUETOOTH_RADIO_OFF)
+        return;
+
+    systemPrintf("  Name: %s  MAC: %s\r\n", broadcastName, stringMac(btMACAddress));
+    systemPrintf("  State: %s\r\n", (bluetoothState == BT_CONNECTED)     ? "Connected"
+                                     : (bluetoothState == BT_PAIRING)    ? "Pairing"
+                                     : (bluetoothState == BT_NOTCONNECTED) ? "Waiting for connection"
+                                                                           : "Off");
+#if BRIDGE_HAS_CLASSIC_BT
+    if (btUsesSpp())
+        systemPrintf("  SPP: %s%s  Pairing mode: %s\r\n", bluetoothSppConnected() ? "connected" : "not connected",
+                     btSppMaster ? " (master to paired unit)" : "",
+                     (settings.btPairingMode == BT_PAIRING_CONFIRM_BUTTON) ? "confirm with PAIR button"
+                                                                           : "Just Works + PIN");
+#endif
+    if (btUsesBle() && (bluetoothSerialBle != nullptr))
+    {
+        BTLESerial *ble = bluetoothSerialBle;
+        systemPrintf("  BLE: %s%s  MTU: %d  TX queued: %d\r\n", ble->connected() ? "connected" : "not connected",
+                     ble->subscribed() ? ", subscribed" : "", ble->mtu(), ble->txBuffered());
+        systemPrintf("  BLE bytes sent: %lu  received: %lu  RX overruns: %lu  TX dropped: %lu  retries: %lu\r\n",
+                     (unsigned long)ble->bytesSent, (unsigned long)ble->bytesReceived,
+                     (unsigned long)ble->rxOverrunBytes, (unsigned long)(ble->txDroppedBytes + bleDroppedBytes),
+                     (unsigned long)ble->notifyRetries);
+    }
+#endif
+}
+
+//----------------------------------------
+// MAC helpers
+//----------------------------------------
 
 // Break string MAC into six uint_8's
 // Convert "94:e6:86:b6:89:0a" to {0x94, 0xE6, 0x86, 0xB6, 0x89, 0x0A}
@@ -606,16 +971,21 @@ void convertMac(char *charMac, uint8_t *convertedMac)
     for (int i = 0; i < 6; ++i)
     {
         int idx = i * 3;
-        sscanf(charMac + idx, "%02x", (unsigned int *)&convertedMac[i]);
+        unsigned int value = 0;
+        sscanf(charMac + idx, "%02x", &value);
+        convertedMac[i] = (uint8_t)value;
     }
 }
 
 // Pretty print a uint_8 array to MAC
+// Returns one of four static buffers (the previous version leaked a malloc on every call)
 char *stringMac(uint8_t *macAddress)
 {
-    int macSize = strlen("00:00:00:00:00:00");
-    char *str = (char *)malloc(macSize + 1);
-    snprintf(str, macSize + 1, "%02X:%02X:%02X:%02X:%02X:%02X", macAddress[0], macAddress[1], macAddress[2],
+    static char strings[4][sizeof("00:00:00:00:00:00")];
+    static uint8_t next = 0;
+    char *str = strings[next];
+    next = (next + 1) % 4;
+    snprintf(str, sizeof(strings[0]), "%02X:%02X:%02X:%02X:%02X:%02X", macAddress[0], macAddress[1], macAddress[2],
              macAddress[3], macAddress[4], macAddress[5]);
     return str;
 }
@@ -645,22 +1015,26 @@ bool deviceIsPairedName()
     return (false);
 }
 
+//----------------------------------------
+// Bridge-to-bridge pairing (Classic only). Interoperates with stock SparkFun BlueSMiRF v2 units: every board
+// advertises 'BlueSMiRF-XXXX-Pairing' while discoverable and looks for 'BlueSMiRF...-Pairing'.
+//----------------------------------------
+
 // Look for devices called "BlueSMiRF-Pairing"
 // Return true if MAC address has been obtained/stored
 bool scanForFriendlyDevices(uint16_t maxScanTimeMs)
 {
-#ifdef COMPILE_BT
+#if defined(COMPILE_BT) && BRIDGE_HAS_CLASSIC_BT
     // Select Bluetooth setup
-    if (settings.btType == BLUETOOTH_RADIO_OFF)
+    if (btActiveType == BLUETOOTH_RADIO_OFF)
         return (false);
-    else if (settings.btType == BLUETOOTH_RADIO_SPP)
-        bluetoothSerial = new BTClassicSerial();
-    else if (settings.btType == BLUETOOTH_RADIO_BLE)
+    else if (btUsesSpp() == false)
     {
         systemPrintln("Discover not supported in BLE mode.");
         return (false);
-        // bluetoothSerial = new BTLESerial();
     }
+    if (bluetoothSerialSpp == nullptr)
+        bluetoothSerialSpp = new BTClassicSerial();
 
     friendlyDeviceFound = false;
 
@@ -672,7 +1046,7 @@ bool scanForFriendlyDevices(uint16_t maxScanTimeMs)
     if (settings.debugBluetooth == true)
         systemPrintln("Starting discover process");
 
-    if (bluetoothSerial->discoverAsync(btAdvertisedDeviceFound) == false)
+    if (bluetoothSerialSpp->discoverAsync(btAdvertisedDeviceFound) == false)
     {
         systemPrintln("Error starting discoverAsync");
     }
@@ -690,17 +1064,17 @@ bool scanForFriendlyDevices(uint16_t maxScanTimeMs)
             delay(1);
         }
 
-        bluetoothSerial->discoverAsyncStop();
+        bluetoothSerialSpp->discoverAsyncStop();
     }
 
     return (friendlyDeviceFound);
 #else
-    systemPrintln("Bluetooth not compiled");
+    systemPrintln("Classic Bluetooth not available");
     return (false);
 #endif
 }
 
-#ifdef COMPILE_BT
+#if defined(COMPILE_BT) && BRIDGE_HAS_CLASSIC_BT
 
 // The remote device will advertise as 'BlueSMiRF-ABCD-Pairing' during pairing discovery mode
 // Look for BlueSMiRF and -Pairing in a name
@@ -739,15 +1113,14 @@ void btAdvertisedDeviceFound(BTAdvertisedDevice *pDevice)
 // can be discovered
 void becomeDiscoverable()
 {
-#ifdef COMPILE_BT
+#if defined(COMPILE_BT) && BRIDGE_HAS_CLASSIC_BT
     // Select Bluetooth setup
-    if (settings.btType == BLUETOOTH_RADIO_OFF)
+    if (btActiveType == BLUETOOTH_RADIO_OFF)
         return;
-    else if (settings.btType == BLUETOOTH_RADIO_BLE)
+    else if (btUsesSpp() == false)
     {
         systemPrintln("Discoverable not supported in BLE mode.");
         return;
-        // bluetoothSerial = new BTLESerial();
     }
 
     // Prep LED values for fading
@@ -755,11 +1128,12 @@ void becomeDiscoverable()
     connectFadeAmount = startingFadeAmount;
     ledState = LED_DISCOVERABLE;
 
-    bluetoothSerial->end();
+    bluetoothSerialSpp->end();
 
     char broadcastNamePairing[50] = "";
 
-    // During discovery, broadcast as 'BlueSMiRF-BC61-Pairing', regardless of nickname setting
+    // During discovery, broadcast as 'BlueSMiRF-BC61-Pairing', regardless of nickname setting or board,
+    // so stock SparkFun BlueSMiRF units find us
     snprintf(broadcastNamePairing, sizeof(broadcastNamePairing), "BlueSMiRF-%02X%02X-Pairing", btMACAddress[4],
              btMACAddress[5]);
 
@@ -773,6 +1147,35 @@ void becomeDiscoverable()
     ledState = LED_OFF;
     return;
 #endif
+}
+
+// ATP / PAIR button (3 s hold): start bridge-to-bridge pairing.
+// Discovery cannot start after the stack has connected (https://github.com/espressif/arduino-esp32/issues/8448), and
+// pairing runs Classic only, so in those cases set a flag and reboot into pairing.
+void bluetoothRequestPairing()
+{
+    if (btActiveType == BLUETOOTH_RADIO_OFF)
+        return;
+    if (btUsesSpp() == false)
+    {
+        systemPrintln("Pairing not supported in BLE mode.");
+        return;
+    }
+
+    if ((bluetoothConnected() == true) || (btActiveType == BLUETOOTH_RADIO_SPP_AND_BLE))
+    {
+        if (settings.debugBluetooth == true)
+        {
+            systemPrintln("Reset for pairing work around");
+            delay(50); // Allow print to finish
+        }
+        settings.btPairOnStartup = true;
+        recordSystemSettings();
+        systemFlush();
+        ESP.restart();
+    }
+
+    bluetoothBeginPairing();
 }
 
 // Start the pairing process
@@ -797,11 +1200,8 @@ void bluetoothBeginPairing()
 }
 
 // Returns true if a connection is open
+// (Previously tested '#ifdef BT_COMPILE', a macro that is never defined, so it always returned false.)
 bool bluetoothConnected()
 {
-#ifdef BT_COMPILE
-    if (bluetoothSerial->connected())
-        return (true);
-#endif
-    return (false);
+    return (bluetoothSppConnected() || bluetoothBleConnected());
 }

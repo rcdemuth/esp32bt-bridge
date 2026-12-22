@@ -1,0 +1,230 @@
+/*
+  Pull firmware updates from GitHub Releases.
+
+  Replaces ESP32-OTA-Pull (v1.0.0 to v1.0.2), which cannot download from GitHub Releases: its HTTPClient does not
+  follow redirects, and every release download URL answers with a 302 to release-assets.githubusercontent.com.
+  It also compared versions as strings ("1.10" < "1.9").
+
+  Manifest format (same keys as ESP32-OTA-Pull, plus optional SHA256 and Size):
+    {"Configurations": [
+      {"Board": "bluesmirf-v2", "Version": "2.0",
+       "URL": "https://github.com/<owner>/<repo>/releases/download/v2.0/esp32bt-bridge_bluesmirf-v2_v2.0.bin",
+       "SHA256": "<64 hex>", "Size": 1234567}, ...]}
+
+  The first entry whose Board matches (or has no Board) is used. When SHA256 is present, the image is hashed while
+  it is written and only marked bootable if the hash matches.
+
+  TLS: certificates are not validated (setInsecure), as with the previous SparkFun updater. The SHA-256 check
+  catches corrupted downloads but not a man-in-the-middle that also rewrites the manifest. See docs/TESTING.md.
+*/
+
+#pragma once
+
+#include <Arduino.h>
+#include <ArduinoJson.h>
+#include <HTTPClient.h>
+#include <Update.h>
+#include <WiFiClientSecure.h>
+#include <mbedtls/sha256.h>
+
+#include "../BridgeCore/Version.h"
+
+namespace ota
+{
+
+enum Result
+{
+    OTA_OK = 0,
+    OTA_HTTP_FAILED,
+    OTA_JSON_ERROR,
+    OTA_NO_BOARD_ENTRY,
+    OTA_BEGIN_FAILED,
+    OTA_WRITE_ERROR,
+    OTA_SIZE_MISMATCH,
+    OTA_HASH_MISMATCH,
+};
+
+inline const char *resultText(Result result)
+{
+    switch (result)
+    {
+    case OTA_OK:
+        return "OK";
+    case OTA_HTTP_FAILED:
+        return "HTTP request failed";
+    case OTA_JSON_ERROR:
+        return "Manifest is not valid JSON";
+    case OTA_NO_BOARD_ENTRY:
+        return "Manifest has no firmware for this board";
+    case OTA_BEGIN_FAILED:
+        return "Not enough space for the update";
+    case OTA_WRITE_ERROR:
+        return "Flash write failed or download was cut short";
+    case OTA_SIZE_MISMATCH:
+        return "Downloaded size does not match the manifest";
+    case OTA_HASH_MISMATCH:
+        return "SHA-256 does not match the manifest, update discarded";
+    }
+    return "Unknown";
+}
+
+struct Release
+{
+    String version;
+    String url;
+    String sha256; // Lower-case hex, empty if the manifest has none
+    int32_t size = -1;
+};
+
+typedef void (*ProgressCallback)(int bytesWritten, int totalLength);
+
+inline void prepareHttp(HTTPClient &http)
+{
+    http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS); // GitHub release URLs redirect (302)
+    http.setRedirectLimit(5);
+    http.setTimeout(15000);
+    http.setUserAgent("esp32bt-bridge");
+}
+
+// Download the manifest and pick the entry for boardId
+inline Result fetchManifest(const char *manifestUrl, const char *boardId, Release &release, int &httpCode)
+{
+    WiFiClientSecure client;
+    client.setInsecure();
+    HTTPClient http;
+    prepareHttp(http);
+    if (!http.begin(client, manifestUrl))
+    {
+        httpCode = -1;
+        return OTA_HTTP_FAILED;
+    }
+    httpCode = http.GET();
+    if (httpCode != HTTP_CODE_OK)
+    {
+        http.end();
+        return OTA_HTTP_FAILED;
+    }
+    String payload = http.getString();
+    http.end();
+
+    JsonDocument doc;
+    if (deserializeJson(doc, payload) != DeserializationError::Ok)
+        return OTA_JSON_ERROR;
+
+    for (JsonObject config : doc["Configurations"].as<JsonArray>())
+    {
+        const char *board = config["Board"] | "";
+        if ((strlen(board) > 0) && (strcmp(board, boardId) != 0))
+            continue;
+        const char *url = config["URL"] | "";
+        if (strlen(url) == 0)
+            continue;
+        release.version = (const char *)(config["Version"] | "");
+        release.url = url;
+        release.sha256 = (const char *)(config["SHA256"] | "");
+        release.sha256.toLowerCase();
+        if (!bridge::isSha256Hex(release.sha256.c_str()))
+            release.sha256 = "";
+        release.size = config["Size"] | -1;
+        return OTA_OK;
+    }
+    return OTA_NO_BOARD_ENTRY;
+}
+
+// Download release.url into the inactive OTA partition. On success the new image boots after ESP.restart().
+inline Result install(const Release &release, ProgressCallback progress, int &httpCode)
+{
+    WiFiClientSecure client;
+    client.setInsecure();
+    HTTPClient http;
+    prepareHttp(http);
+    if (!http.begin(client, release.url))
+    {
+        httpCode = -1;
+        return OTA_HTTP_FAILED;
+    }
+    httpCode = http.GET();
+    if (httpCode != HTTP_CODE_OK)
+    {
+        http.end();
+        return OTA_HTTP_FAILED;
+    }
+
+    int totalLength = http.getSize(); // -1 if the server did not send Content-Length
+    if ((release.size > 0) && (totalLength > 0) && (totalLength != release.size))
+    {
+        http.end();
+        return OTA_SIZE_MISMATCH;
+    }
+
+    if (!Update.begin((totalLength > 0) ? (size_t)totalLength : UPDATE_SIZE_UNKNOWN))
+    {
+        http.end();
+        return OTA_BEGIN_FAILED;
+    }
+
+    mbedtls_sha256_context sha;
+    mbedtls_sha256_init(&sha);
+    mbedtls_sha256_starts(&sha, 0); // 0 = SHA-256
+
+    NetworkClient *stream = http.getStreamPtr();
+    static uint8_t buffer[2048];
+    int written = 0;
+    uint32_t lastData = millis();
+    Result result = OTA_OK;
+
+    while ((totalLength < 0) || (written < totalLength))
+    {
+        size_t available = stream->available();
+        if (available == 0)
+        {
+            if (!http.connected() || ((millis() - lastData) > 15000))
+                break; // Done (unknown length) or stalled
+            delay(1);
+            continue;
+        }
+        size_t toRead = (available < sizeof(buffer)) ? available : sizeof(buffer);
+        size_t got = stream->readBytes(buffer, toRead);
+        if (got == 0)
+            continue;
+        lastData = millis();
+        mbedtls_sha256_update(&sha, buffer, got);
+        if (Update.write(buffer, got) != got)
+        {
+            result = OTA_WRITE_ERROR;
+            break;
+        }
+        written += got;
+        if (progress != nullptr)
+            progress(written, (totalLength > 0) ? totalLength : written);
+    }
+    http.end();
+
+    uint8_t digest[32];
+    mbedtls_sha256_finish(&sha, digest);
+    mbedtls_sha256_free(&sha);
+
+    if ((result == OTA_OK) && (totalLength > 0) && (written != totalLength))
+        result = OTA_WRITE_ERROR;
+    if ((result == OTA_OK) && (release.size > 0) && (written != release.size))
+        result = OTA_SIZE_MISMATCH;
+    if ((result == OTA_OK) && (release.sha256.length() == 64))
+    {
+        char hex[65];
+        for (int x = 0; x < 32; x++)
+            snprintf(&hex[x * 2], 3, "%02x", digest[x]);
+        if (release.sha256 != String(hex))
+            result = OTA_HASH_MISMATCH;
+    }
+
+    if (result != OTA_OK)
+    {
+        Update.abort();
+        return result;
+    }
+    if (!Update.end(true))
+        return OTA_WRITE_ERROR;
+    return OTA_OK;
+}
+
+} // namespace ota

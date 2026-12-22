@@ -15,7 +15,7 @@
       serialReceiveBuffer receives incoming serial from UART0 and gets moved into
       bluetoothWrite() (which uses a bluetoothRxSize'd buffer)
       serialTransmitBuffer receives data from Bluetooth (with uses a bluetoothTxSize'd buffer)
-      and gets Serial.write to UART0
+      and gets SerialBridge.write to UART0
 
   The serialReceiveBuffer and serialTransmitBuffer are needed in case:
       The external system drives CTS high (CTS is asserted) indicating the BlueSMiRF should stop transmitting serial
@@ -33,24 +33,21 @@
     # is seen as a script comment. Anything following a # will be ignored.
 
 
-  Dependencies:
-  * Arduino Core: esp32 v2.0.17
+  esp32bt-bridge: generic ESP32 serial <-> Bluetooth bridge, based on the SparkFun BlueSMiRF-v2 firmware with the
+  Bluetooth stack of SparkFun RTK Everywhere v3.5. See docs/BLUETOOTH.md, docs/BOARDS.md and docs/UPSTREAMS.md.
+
+  Dependencies (pinned in /build.sh):
+  * Arduino Core: esp32 v3.0.7 (the core RTK Everywhere v3.5 builds with)
   * Libraries:
-    * ESP32-OTA-Pull: v1.0.0
-    * ESP32_BleSerial: v1.0.4
     * JC_Button: v2.1.2
+    * ArduinoJson: v7.4.2 (firmware update manifest)
+  * Bundled in src/: BluetoothSerial (RTK Everywhere v3.5 copy), BleNus (BLE Nordic UART Service), BridgeCore
 
-  Board settings:
-  * Board: ESP32 Dev Module
-  * Flash Size: 8MB
-  * Partition Scheme: Use custom partition file called BlueSMiRF_Partitions.csv (or built-in "Minimal SPIFFs (1.9MB APP
-  with OTA)")
-  * PSRAM: Enabled
-
-  Partitions:
-  * app0 0x3C0000 3.9MB
-  * app1 0x3C0000 3.9MB
-  * spiffs 0x1000 4096
+  Boards (src/BridgeCore/BoardTable.h, selected with -DBRIDGE_BOARD=...):
+  * SparkFun BlueSMiRF v2 (default for ESP32 builds): FQBN esp32:esp32:esp32:FlashSize=8M,PSRAM=enabled,
+    partitions Firmware/BlueSMiRF_Partitions.csv (app0/app1 0x3C0000)
+  * ESP32 DevKit, ESP32-S3/C3/C6 dev kits: 4 MB flash, Firmware/Bridge_Partitions_4MB.csv
+  Use ./build.sh <target> (or make) to get the right options; see README.md.
 */
 
 #define COMPILE_BT   // Comment out to remove Bluetooth functionality
@@ -65,6 +62,8 @@
 // Hardware connections
 //=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=
 #define PIN_UNDEFINED 255
+
+#include "boards.h" // Board pin table and chip capabilities
 
 uint8_t pin_pairButton = PIN_UNDEFINED;
 uint8_t pin_cts = PIN_UNDEFINED;
@@ -82,7 +81,7 @@ uint8_t pin_connectLED = PIN_UNDEFINED;
 #include "bluetoothSelect.h"
 #endif // COMPILE_BT
 
-#include <driver/uart.h> //Required for uart_set_rx_full_threshold() on cores <v2.0.5
+#include <esp_mac.h> // esp_read_mac() (core 3.x moved it out of esp_system.h)
 
 TaskHandle_t btReadTaskHandle = nullptr; // Store task handle so that we can delete it if needed
 const int btReadTaskStackSize = 3000;
@@ -100,6 +99,8 @@ bool btPrintEchoExit = false; // When true, exit command mode.
 // Global variables - Serial
 //-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-
 // Buffer to receive serial data from the serial port, for transmission via the radio
+uint32_t serialRxBufferSize = 0; // Allocated size of serialReceiveBuffer (set by serialStart)
+uint32_t serialTxBufferSize = 0; // Allocated size of serialTransmitBuffer (set by serialStart)
 uint32_t serialRxHead = 0;
 uint32_t serialRxTail = 0;
 uint8_t *serialReceiveBuffer = nullptr; // Buffer to receive serial data from the serial port
@@ -171,10 +172,15 @@ const int buttonTaskStackSize = 2000;
 //-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-
 #ifdef COMPILE_WIFI
 
-#include "ESP32OTAPull.h" //http://librarymanager/All#ESP-OTA-Pull Used for getting
+#include "src/Ota/OtaGithub.h" // Pull update from GitHub Releases (follows redirects, checks SHA-256)
 
+// Firmware updates come from the GitHub Releases of this repository, never from SparkFun.
+// The release workflow attaches one binary per board plus this manifest (ESP32-OTA-Pull JSON format, with SHA256).
+// Override at build time with -DOTA_FIRMWARE_JSON_URL=\"...\" for a fork.
+#ifndef OTA_FIRMWARE_JSON_URL
 #define OTA_FIRMWARE_JSON_URL                                                                                          \
-    "https://raw.githubusercontent.com/sparkfun/SparkFun_BlueSMiRF-v2_Binaries/main/BlueSMiRF-Firmware.json"
+    "https://github.com/rcdemuth/esp32bt-bridge/releases/latest/download/esp32bt-bridge-ota.json"
+#endif
 #endif
 //-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-
 
@@ -192,11 +198,12 @@ const int ledTaskStackSize = 2000;
 
 // Global variables
 //-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-
-char platformPrefix[12] = "BlueSMiRF"; // Sets the prefix for broadcast names
+char platformPrefix[12] = "BlueSMiRF"; // Sets the prefix for broadcast names (from the board table)
 uint8_t btMACAddress[6];
-char broadcastName[50]; // The serial string that is broadcast. Ex: 'BlueSMiRF-BC61'
-char broadcastNamePaired[50]; // The serial string that is broadcast when paired. Ex: 'BlueSMiRF-BC61-Paired'
-char broadcastNameConnected[50]; // The serial string that is broadcast once connected to. Ex: 'BlueSMiRF-BC61-Connected'
+// Sized to hold btNickname (50) plus suffixes; the radio name is later clipped to 29 characters
+char broadcastName[50 + sizeof("-BLE")];                                   // Ex: 'BlueSMiRF-BC61'
+char broadcastNamePaired[sizeof(broadcastName) + sizeof("-Paired")];       // Ex: 'BlueSMiRF-BC61-Paired'
+char broadcastNameConnected[sizeof(broadcastName) + sizeof("-Connected")]; // Ex: 'BlueSMiRF-BC61-Connected'
 
 Settings tempSettings; // Temporary settings used for command processing
 
@@ -217,11 +224,16 @@ const int maxFadeBrightness =
 
 bool friendlyDeviceFound = false; // Goes true during manual pairing if friendly device is discovered
 
+uint8_t pin_rgbLED = PIN_UNDEFINED;   // Addressable RGB LED (dev kits). Blue = connect, green = status.
+uint8_t btActiveType = BLUETOOTH_RADIO_OFF; // Radio mode running this boot (settings.btType adjusted for the chip)
+volatile bool btDisconnectRequest = false;  // ATH: drop Bluetooth clients from loop() after "OK" is sent
+volatile bool uartReconfigureRequest = false; // Baud rate or pins changed: apply from loop()
+
 //-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-
 
 void setup()
 {
-    Serial.begin(115200); // Start serial for any initial debug messages
+    SerialBridge.begin(115200); // Start serial for any initial debug messages
 
     loadSettings(); // Get settings from NVM
 
@@ -258,8 +270,21 @@ void loop()
     reportHeap(); // Display available RAM on heap
 
 #ifdef COMPILE_BT
-    bluetoothUpdate(); // Check for BLE connections (polled since BleSerial v2 removed callbacks)
+    bluetoothUpdate(); // Apply connect/disconnect events from SPP and BLE, reconnect paired units
+
+    if (btDisconnectRequest == true)
+    {
+        btDisconnectRequest = false;
+        systemFlush();             // Let the "OK" reach the remote before the link drops
+        bluetoothDisconnectAll(); // ATH
+    }
 #endif
+
+    if (uartReconfigureRequest == true)
+    {
+        uartReconfigureRequest = false;
+        serialApplyUartSettings(); // New baud rate / pins after leaving command mode
+    }
 
     // Force exit command mode if Bluetooth link is dropped
     if (btPrintEchoExit == true)

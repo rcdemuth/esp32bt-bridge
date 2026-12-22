@@ -78,7 +78,7 @@ uint8_t readPairButton()
 void factoryDefaults() {}
 void recordSystemSettings() {}
 
-void systemPrintln(char *toPrint)
+void systemPrintln(const char *toPrint)
 {
   Serial.println(toPrint);
 }

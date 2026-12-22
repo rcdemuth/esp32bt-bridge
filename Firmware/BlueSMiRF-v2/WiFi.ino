@@ -71,13 +71,6 @@ bool wifiConnect()
 
 #ifdef COMPILE_WIFI
 
-// The token is provided at compile time via build flags
-#define DEVELOPMENT_TOKEN 0xAA, 0xBB, 0xCC, 0xDD, 0x00, 0x11, 0x22, 0x33, 0x0A, 0x0B, 0x0C, 0x0D, 0x00, 0x01, 0x02, 0x03
-#ifndef BLUESMIRF_PRIVATE_REPO_TOKEN
-#warning Using the DEVELOPMENT_TOKEN for github!
-#define BLUESMIRF_PRIVATE_REPO_TOKEN DEVELOPMENT_TOKEN
-#endif // BLUESMIRF_PRIVATE_REPO_TOKEN
-
     reportHeapNow();
 
     WiFiMulti wifiMulti;
@@ -133,82 +126,67 @@ void formatFirmwareVersion(uint8_t major, uint8_t minor, char *buffer, int buffe
 }
 
 // Returns true if we successfully got the versionAvailable
-// Modifies versionAvailable with OTA getVersion response
+// Modifies versionAvailable with the version listed for this board in the release manifest
 bool otaCheckVersion(char *versionAvailable, uint8_t versionAvailableLength)
 {
     bool gotVersion = false;
 #ifdef COMPILE_WIFI
-
-    char versionString[21];
-    getFirmwareVersion(versionString, sizeof(versionString));
-
     const char *url = OTA_FIRMWARE_JSON_URL;
     systemPrintf("Checking to see if an update is available from %s\r\n", url);
 
-    ESP32OTAPull ota;
+    ota::Release release;
+    int httpCode = 0;
+    ota::Result result = ota::fetchManifest(url, board.id, release, httpCode);
 
-    int response = ota.CheckForOTAUpdate(url, versionString, ESP32OTAPull::DONT_DO_UPDATE);
-
-    // We don't care if the library thinks the available firmware is newer, we just need a successful JSON parse
-    if (response == ESP32OTAPull::UPDATE_AVAILABLE || response == ESP32OTAPull::NO_UPDATE_AVAILABLE)
+    if (result == ota::OTA_OK)
     {
         gotVersion = true;
-
-        // Call getVersion after original inquiry
-        String otaVersion = ota.GetVersion();
-        otaVersion.toCharArray(versionAvailable, versionAvailableLength);
+        release.version.toCharArray(versionAvailable, versionAvailableLength);
+        log_d("Available OTA firmware version: %s (%s)", versionAvailable, release.url.c_str());
     }
-    else if (response == ESP32OTAPull::HTTP_FAILED)
+    else if (result == ota::OTA_HTTP_FAILED)
     {
-        systemPrintln("Firmware server not available");
+        if (httpCode == 404)
+            systemPrintln("Firmware server has no release manifest yet (HTTP 404)");
+        else
+            systemPrintf("Firmware server not available (HTTP %d)\r\n", httpCode);
     }
     else
     {
-        systemPrintln("OTA failed");
+        systemPrintf("OTA failed: %s\r\n", ota::resultText(result));
     }
-
-    if (gotVersion == true)
-        log_d("Available OTA firmware version: %s\r\n", versionAvailable);
-
 #endif // COMPILE_WIFI
     return (gotVersion);
 }
 
-// Force updates firmware using OTA pull
-// Exits by either updating firmware and resetting, or failing due to old/bad firmware version
+// Install the firmware listed for this board in the release manifest
+// Exits by either updating firmware and resetting, or failing
 void otaUpdate()
 {
 #ifdef COMPILE_WIFI
-    char versionString[9];
-    formatFirmwareVersion(0, 0, versionString, sizeof(versionString));
-
-    ESP32OTAPull ota;
-
-    int response;
-    const char *url = OTA_FIRMWARE_JSON_URL;
-    response = ota.CheckForOTAUpdate(url, &versionString[1], ESP32OTAPull::DONT_DO_UPDATE);
-
-    if (response == ESP32OTAPull::UPDATE_AVAILABLE)
+    ota::Release release;
+    int httpCode = 0;
+    ota::Result result = ota::fetchManifest(OTA_FIRMWARE_JSON_URL, board.id, release, httpCode);
+    if (result != ota::OTA_OK)
     {
-        systemPrintln("Installing new firmware");
-        ota.SetCallback(otaPullCallback);
-        ota.CheckForOTAUpdate(url, &versionString[1]); // Install new firmware, no reset
+        systemPrintf("OTA Update: %s (HTTP %d)\r\n", ota::resultText(result), httpCode);
+        return;
+    }
 
+    systemPrintf("Installing firmware %s for %s\r\n", release.version.c_str(), board.id);
+    if (release.sha256.length() == 0)
+        systemPrintln("Warning: manifest has no SHA-256, image integrity is not checked");
+
+    result = ota::install(release, otaPullCallback, httpCode);
+    if (result == ota::OTA_OK)
+    {
+        systemPrintln("\r\nFirmware updated. Rebooting.");
+        systemFlush();
+        delay(500);
         ESP.restart();
     }
-    else if (response == ESP32OTAPull::NO_UPDATE_AVAILABLE)
-    {
-        systemPrintln("OTA Update: Current firmware is up to date");
-    }
-    else if (response == ESP32OTAPull::HTTP_FAILED)
-    {
-        systemPrintln("OTA Update: Firmware server not available");
-    }
     else
-    {
-        systemPrintln("OTA Update: OTA failed");
-    }
-
+        systemPrintf("\r\nOTA Update failed: %s (HTTP %d)\r\n", ota::resultText(result), httpCode);
 #endif // COMPILE_WIFI
 }
 
@@ -247,49 +225,7 @@ void otaDisplayPercentage(int bytesWritten, int totalLength, bool alwaysDisplay)
 // We can't use just the float number: v3.12 is a greater version than v3.9 but it is a smaller float number
 bool isReportedVersionNewer(char *reportedVersion, char *currentVersion)
 {
-    int currentVersionNumberMajor = 0;
-    int currentVersionNumberMinor = 0;
-    int currentDay = 0;
-    int currentMonth = 0;
-    int currentYear = 0;
-
-    int reportedVersionNumberMajor = 0;
-    int reportedVersionNumberMinor = 0;
-    int reportedDay = 0;
-    int reportedMonth = 0;
-    int reportedYear = 0;
-
-    breakVersionIntoParts(currentVersion, &currentVersionNumberMajor, &currentVersionNumberMinor, &currentYear,
-                          &currentMonth, &currentDay);
-    breakVersionIntoParts(reportedVersion, &reportedVersionNumberMajor, &reportedVersionNumberMinor, &reportedYear,
-                          &reportedMonth, &reportedDay);
-
-    log_d("currentVersion (%s): %d.%d %d %d %d", currentVersion, currentVersionNumberMajor, currentVersionNumberMinor,
-          currentYear, currentMonth, currentDay);
-    log_d("reportedVersion (%s): %d.%d %d %d %d", reportedVersion, reportedVersionNumberMajor,
-          reportedVersionNumberMinor, reportedYear, reportedMonth, reportedDay);
-
-    // Production firmware is named "2.6"
-
-    if (reportedVersionNumberMajor > currentVersionNumberMajor)
-        return (true);
-    if (reportedVersionNumberMajor == currentVersionNumberMajor &&
-        reportedVersionNumberMinor > currentVersionNumberMinor)
-        return (true);
-    return (false);
-
-    // Check which date is more recent
-    // https://stackoverflow.com/questions/5283120/date-comparison-to-find-which-is-bigger-in-c
-    int reportedVersionScore = reportedDay + reportedMonth * 100 + reportedYear * 2000;
-    int currentVersionScore = currentDay + currentMonth * 100 + currentYear * 2000;
-
-    if (reportedVersionScore > currentVersionScore)
-    {
-        log_d("Reported version is greater");
-        return (true);
-    }
-
-    return (false);
+    return bridge::isVersionNewer(reportedVersion, currentVersion);
 }
 
 // Version number comes in as v2.7-Jan 5 2023

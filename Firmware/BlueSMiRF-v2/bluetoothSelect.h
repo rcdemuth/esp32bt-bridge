@@ -1,37 +1,48 @@
+/*
+  Bluetooth transports for esp32bt-bridge.
+
+  BTSerialInterface is the common byte-stream API used by Bluetooth.ino and the bridge tasks. Two transports:
+    BTClassicSerial  Classic Bluetooth SPP. Local copy of the BluetoothSerial library from SparkFun RTK Everywhere
+                     v3.5 (runtime RX/TX queue sizes, PSRAM queues, ACL tracking) plus the BlueSMiRF connect
+                     timeouts. Original ESP32 only.
+    BTLESerial       BLE Nordic UART Service (src/BleNus/BleNusSerial). Every chip.
+
+  Both can run at once (BLUETOOTH_RADIO_SPP_AND_BLE), as in RTK Everywhere. Pairing/discovery calls that only exist
+  for SPP (connect as master, discoverAsync) are called on BTClassicSerial directly.
+*/
+
+#pragma once
+
 #ifdef COMPILE_BT
 
-// We use a local copy of the BluetoothSerial library so that we can make the following changes:
-//* Adjust the TX and RX buffers
-//* Adjust the Bluetooth connection timeout
+#if BRIDGE_HAS_CLASSIC_BT
+// We use a local copy of the BluetoothSerial library so that we can:
+//* Adjust the TX and RX queue sizes at runtime (and place them in PSRAM)
+//* Adjust the connection and scan timeouts
+// See issues: https://github.com/sparkfun/SparkFun_RTK_Firmware/issues/23 and /469
 #include "src/BluetoothSerial/BluetoothSerial.h"
+#endif
 
-#include <BleSerial.h> //Click here to get the library: http://librarymanager/All#ESP32_BleSerial v1.0.4 by Avinab Malla
+#include "src/BleNus/BleNusSerial.h"
 
 extern void systemPrintln(const char *value);
 
 class BTSerialInterface
 {
   public:
-    BTSerialInterface(){};
-    ~BTSerialInterface(){};
+    virtual ~BTSerialInterface()
+    {
+    }
 
-    virtual bool begin(String deviceName, bool isMaster, uint16_t rxQueueSize, uint16_t txQueueSize) = 0;
-
-    virtual bool connect(uint8_t remoteAddress[], int channel = 0,
-                         esp_spp_sec_t sec_mask = (ESP_SPP_SEC_ENCRYPT | ESP_SPP_SEC_AUTHENTICATE),
-                         esp_spp_role_t role = ESP_SPP_ROLE_MASTER, uint16_t connectTimeoutMs = 10000) = 0;
-
-    virtual bool connect(String remoteName, uint16_t scanTimeoutMs = 32000) = 0;
-
-    virtual bool connected(int timeout = 0) = 0;
-
-    virtual void disconnect() = 0;
+    // localName, isMaster (SPP only), disableBLE (SPP only), rxQueueSize, txQueueSize
+    virtual bool begin(const char *deviceName, bool isMaster, bool disableBLE, uint16_t rxQueueSize,
+                       uint16_t txQueueSize) = 0;
     virtual void end() = 0;
+    virtual bool setName(const char *deviceName) = 0;
 
-    virtual bool discoverAsync(BTAdvertisedDeviceCb cb, int timeout = 0x30 * 1280) = 0; // 61,440ms
-    virtual void discoverAsyncStop() = 0;
+    virtual bool connected() = 0;
+    virtual bool disconnect() = 0;
 
-    virtual esp_err_t register_callback(esp_spp_cb_t callback) = 0;
     virtual void setTimeout(unsigned long timeout) = 0;
 
     virtual int available() = 0;
@@ -43,36 +54,18 @@ class BTSerialInterface
     virtual void flush() = 0;
 };
 
-class BTClassicSerial : public virtual BTSerialInterface, public BluetoothSerial
+#if BRIDGE_HAS_CLASSIC_BT
+
+#include <esp_bt_device.h>
+
+class BTClassicSerial : public BTSerialInterface, public BluetoothSerial
 {
     // Everything is already implemented in BluetoothSerial since the code was
     // originally written using that class
   public:
-    bool begin(String deviceName, bool isMaster, uint16_t rxQueueSize, uint16_t txQueueSize)
+    bool begin(const char *deviceName, bool isMaster, bool disableBLE, uint16_t rxQueueSize, uint16_t txQueueSize)
     {
-        return BluetoothSerial::begin(deviceName, isMaster, rxQueueSize, txQueueSize);
-    }
-
-    bool connect(uint8_t remoteAddress[], int channel, esp_spp_sec_t sec_mask, esp_spp_role_t role,
-                 uint16_t connectTimeout)
-    {
-        return BluetoothSerial::connect(remoteAddress, channel, sec_mask, role, connectTimeout);
-    }
-
-    bool connect(String remoteName, uint16_t scanTimeoutMs)
-    {
-        return BluetoothSerial::connect(remoteName, scanTimeoutMs);
-    }
-
-    // Returns true if connection is open
-    bool connected(int timeout)
-    {
-        return BluetoothSerial::connected(timeout);
-    }
-
-    void disconnect()
-    {
-        BluetoothSerial::disconnect();
+        return BluetoothSerial::begin(String(deviceName), isMaster, disableBLE, rxQueueSize, txQueueSize);
     }
 
     void end()
@@ -80,23 +73,26 @@ class BTClassicSerial : public virtual BTSerialInterface, public BluetoothSerial
         BluetoothSerial::end();
     }
 
-    bool discoverAsync(BTAdvertisedDeviceCb cb, int timeout)
+    // Rename without restarting the stack (a second begin() would re-run SPP init and start a second server)
+    bool setName(const char *deviceName)
     {
-        return BluetoothSerial::discoverAsync(cb, timeout);
-    }
-    void discoverAsyncStop()
-    {
-        BluetoothSerial::discoverAsyncStop();
+        return (esp_bt_dev_set_device_name(deviceName) == ESP_OK);
     }
 
-    esp_err_t register_callback(esp_spp_cb_t callback)
+    // Returns true if an SPP connection is open
+    bool connected()
     {
-        return BluetoothSerial::register_callback(callback);
+        return BluetoothSerial::connected(0);
+    }
+
+    bool disconnect()
+    {
+        return BluetoothSerial::disconnect();
     }
 
     void setTimeout(unsigned long timeout)
     {
-        BluetoothSerial::setTimeout(timeout);
+        BluetoothSerial::setTimeout((int)timeout);
     }
 
     int available()
@@ -130,111 +126,72 @@ class BTClassicSerial : public virtual BTSerialInterface, public BluetoothSerial
     }
 };
 
-class BTLESerial : public virtual BTSerialInterface, public BleSerial
+#endif // BRIDGE_HAS_CLASSIC_BT
+
+// BLE Nordic UART Service. LEDs stay with the firmware (no led_pin, unlike ESP32_BleSerial which defaults to GPIO13,
+// the BlueSMiRF CONNECT LED).
+class BTLESerial : public BTSerialInterface, public BleNusSerial
 {
   public:
-    // Missing from BleSerial
-    bool begin(String deviceName, bool isMaster, uint16_t rxQueueSize, uint16_t txQueueSize)
+    bool begin(const char *deviceName, bool isMaster, bool disableBLE, uint16_t rxQueueSize, uint16_t txQueueSize)
     {
-        BleSerial::begin(deviceName.c_str());
-        return true;
-    }
-
-    bool connect(uint8_t remoteAddress[], int channel, esp_spp_sec_t sec_mask, esp_spp_role_t role,
-                 uint16_t connectTimeout)
-    {
-        systemPrintln("Not yet implemented");
-        return (false); // Not implemented in BLE
-    }
-
-    bool connect(String remoteName, uint16_t scanTimeoutMs)
-    {
-        systemPrintln("Not yet implemented");
-        return (false); // Not implemented in BLE
-    }
-
-    // Returns true if connection is open
-    bool connected(int timeout)
-    {
-        return (BleSerial::connected());
-    }
-
-    void disconnect()
-    {
-        // Server->disconnect(Server->getConnId());
-        // No longer used in v2 of BleSerial
+        return BleNusSerial::begin(deviceName, rxQueueSize, txQueueSize);
     }
 
     void end()
     {
-        BleSerial::end();
+        BleNusSerial::end();
     }
 
-    bool discoverAsync(BTAdvertisedDeviceCb cb, int timeout)
+    bool setName(const char *deviceName)
     {
-        systemPrintln("Not yet implemented");
-        return (false); // Not implemented in BLE
-    }
-    void discoverAsyncStop()
-    {
-        return; // Not implemented in BLE
+        return BleNusSerial::setName(deviceName);
     }
 
-    esp_err_t register_callback(esp_spp_cb_t callback)
+    bool connected()
     {
-        return ESP_OK;
+        return BleNusSerial::connected();
+    }
+
+    bool disconnect()
+    {
+        return BleNusSerial::disconnect();
     }
 
     void setTimeout(unsigned long timeout)
     {
-        BleSerial::setTimeout(timeout);
+        BleNusSerial::setTimeout(timeout);
     }
 
     int available()
     {
-        return BleSerial::available();
+        return BleNusSerial::available();
     }
 
     size_t readBytes(uint8_t *buffer, size_t bufferSize)
     {
-        return BleSerial::readBytes(buffer, bufferSize);
+        return BleNusSerial::readBytes(buffer, bufferSize);
     }
 
     int read()
     {
-        return BleSerial::read();
+        return BleNusSerial::read();
     }
 
     size_t write(const uint8_t *buffer, size_t size)
     {
-        return BleSerial::write(buffer, size);
+        return BleNusSerial::write(buffer, size);
     }
 
     size_t write(uint8_t value)
     {
-        return BleSerial::write(value);
+        return BleNusSerial::write(value);
     }
 
     void flush()
     {
-        BleSerial::flush();
+        BleNusSerial::flush();
     }
-
-    // Callbacks removed in v2 of BleSerial. Using polled connected() in bluetoothUpdate()
-    // override BLEServerCallbacks
-    // void onConnect(BLEServer *pServer)
-    // {
-    //     connectionCallback(ESP_SPP_SRV_OPEN_EVT, nullptr); // Trigger callback to bluetoothCallback()
-    // }
-
-    // void onDisconnect(BLEServer *pServer)
-    // {
-    //     connectionCallback(ESP_SPP_CLOSE_EVT, nullptr); // Trigger callback to bluetoothCallback()
-    //     // Server->startAdvertising(); // No longer used in v2 of BleSerial
-    // }
-
-  private:
-    esp_spp_cb_t connectionCallback;
 };
 
 #endif // COMPILE_BT

@@ -3,7 +3,7 @@ uint32_t availableTXBytes()
 {
     if (serialTxHead >= serialTxTail)
         return (serialTxHead - serialTxTail);
-    return (settings.serialTransmitBufferSize - serialTxTail + serialTxHead);
+    return (serialTxBufferSize - serialTxTail + serialTxHead);
 }
 
 // Return number of bytes sitting in the serial receive buffer
@@ -11,7 +11,7 @@ uint32_t availableRXBytes()
 {
     if (serialRxHead >= serialRxTail)
         return (serialRxHead - serialRxTail);
-    return (settings.serialReceiveBufferSize - serialRxTail + serialRxHead);
+    return (serialRxBufferSize - serialRxTail + serialRxHead);
 }
 
 // Returns true if CTS is asserted (low = host says it's ok to send data)
@@ -76,20 +76,20 @@ uint16_t availableTXCommandBytes()
 }
 
 // Add given byte to serialTransmitBuffer
-// See serialWriteTask for the actual Serial.write
+// See serialWriteTask for the actual SerialBridge.write
 void serialAddToOutputBuffer(uint8_t data)
 {
     // Make sure there is enough room in the buffer
-    if ((settings.serialTransmitBufferSize - availableTXBytes()) < 32)
+    if ((serialTxBufferSize - availableTXBytes()) < 32)
     {
         // Print direct to serial port, don't use systemPrintf
-        Serial.printf("\r\nserialTransmitBuffer overflow! sizeof(serialTransmitBuffer): %d availableTXBytes(): %d\r\n",
-                      settings.serialTransmitBufferSize, availableTXBytes());
+        SerialBridge.printf("\r\nserialTransmitBuffer overflow! sizeof(serialTransmitBuffer): %d availableTXBytes(): %d\r\n",
+                      serialTxBufferSize, availableTXBytes());
     }
 
     // Add this byte to the serial output buffer
     serialTransmitBuffer[serialTxHead++] = data;
-    serialTxHead %= settings.serialTransmitBufferSize;
+    serialTxHead %= serialTxBufferSize;
 }
 
 // If we are in command mode, ignore characters coming in from the Bluetooth radio
@@ -101,37 +101,62 @@ void bluetoothSerialAddToOutputBuffer(uint8_t data)
     serialAddToOutputBuffer(data);
 }
 
+// Bridge UART pins: board table, or AT-UartTxPin / AT-UartRxPin on generic boards
+uint8_t uartTxPin()
+{
+    return boardPin(settings.uartTxPin, board.uartTx);
+}
+
+uint8_t uartRxPin()
+{
+    return boardPin(settings.uartRxPin, board.uartRx);
+}
+
+// Boards without PSRAM cannot hold the 500 KB defaults (sized for the BlueSMiRF's PSRAM)
+uint32_t serialBufferSize(uint32_t requested, uint32_t noPsramLimit)
+{
+    if ((ESP.getPsramSize() == 0) && (requested > noPsramLimit))
+        return noPsramLimit;
+    return requested;
+}
+
 // Restart serial port at user setting baud rate
 // Malloc the Tx and Rx buffers
 // Calculate RTS thresholds
 // Start serial tasks
 void serialStart()
 {
-    Serial.flush(); // Finish printing any errors before closing to avoid corruption
-    Serial.end();   // Close port before setting buffer size
-
-    Serial.setRxBufferSize(settings.uartReceiveBufferSize);
-    Serial.setTimeout(settings.serialTimeout); // Requires serial traffic on the UART pins for detection
-    Serial.begin(settings.baudRate);           // Restart serial at correct baud rate
-
-    // Reduce threshold value above which RX FIFO full interrupt is generated
-    // Allows more time between when the UART interrupt occurs and when the FIFO buffer overruns
-    // Serial.setRxFIFOFull(50); //Available in >v2.0.5
-    uart_set_rx_full_threshold(0, settings.serialRxFullThreshold); // uart_num, threshold
+    SerialBridge.flush(); // Finish printing any errors before closing to avoid corruption
+    SerialBridge.end();   // Close port before setting buffer size
 
     // Error check
     if (settings.serialReceiveBufferSize == 0 || settings.serialTransmitBufferSize == 0)
         factoryDefaults(); // NVM is corrupt
 
+    // Buffer sizes are fixed until the next start: changing AT-Serial*BufferSize takes effect after a reboot.
+    // (Previously ATX applied the new size to buffers that had not been reallocated.)
+    serialRxBufferSize = serialBufferSize(settings.serialReceiveBufferSize, 32 * 1024);
+    serialTxBufferSize = serialBufferSize(settings.serialTransmitBufferSize, 16 * 1024);
+
+    SerialBridge.setRxBufferSize(serialBufferSize(settings.uartReceiveBufferSize, 16 * 1024));
+    SerialBridge.setTimeout(settings.serialTimeout); // Requires serial traffic on the UART pins for detection
+    int8_t rx = (uartRxPin() == PIN_UNDEFINED) ? -1 : uartRxPin();
+    int8_t tx = (uartTxPin() == PIN_UNDEFINED) ? -1 : uartTxPin();
+    SerialBridge.begin(settings.baudRate, SERIAL_8N1, rx, tx); // Restart serial at correct baud rate and pins
+
+    // Reduce threshold value above which RX FIFO full interrupt is generated
+    // Allows more time between when the UART interrupt occurs and when the FIFO buffer overruns
+    SerialBridge.setRxFIFOFull(settings.serialRxFullThreshold);
+
     if (serialReceiveBuffer != nullptr)
         free(serialReceiveBuffer);
 
-    serialReceiveBuffer = (uint8_t *)malloc(settings.serialReceiveBufferSize * sizeof(uint8_t));
+    serialReceiveBuffer = (uint8_t *)malloc(serialRxBufferSize * sizeof(uint8_t));
 
     if (serialReceiveBuffer == nullptr)
     {
         // Print direct to serial port, don't use systemPrint
-        Serial.println("Error: serialReceiveBuffer failed to malloc. Freezing.");
+        SerialBridge.println("Error: serialReceiveBuffer failed to malloc. Freezing.");
         while (1)
             ;
     }
@@ -139,19 +164,19 @@ void serialStart()
     if (serialTransmitBuffer != nullptr)
         free(serialTransmitBuffer);
 
-    serialTransmitBuffer = (uint8_t *)malloc(settings.serialTransmitBufferSize * sizeof(uint8_t));
+    serialTransmitBuffer = (uint8_t *)malloc(serialTxBufferSize * sizeof(uint8_t));
 
     if (serialTransmitBuffer == nullptr)
     {
         // Print direct to serial port, don't use systemPrint
-        Serial.println("Error: serialTransmitBuffer failed to malloc. Freezing.");
+        SerialBridge.println("Error: serialTransmitBuffer failed to malloc. Freezing.");
         while (1)
             ;
     }
 
     // Calculate RTS high and low water marks
-    rtsStartSendingBytes = settings.serialReceiveBufferSize * ((float)settings.rtsStartSendingPercent / 100.0);
-    rtsStopSendingBytes = settings.serialReceiveBufferSize * ((float)settings.rtsStopSendingPercent / 100.0);
+    rtsStartSendingBytes = serialRxBufferSize * ((float)settings.rtsStartSendingPercent / 100.0);
+    rtsStopSendingBytes = serialRxBufferSize * ((float)settings.rtsStopSendingPercent / 100.0);
 
     // Reads data from Bluetooth and sends to serialTransmitBuffer
     if (serialReadTaskHandle == nullptr)
@@ -161,7 +186,7 @@ void serialStart()
                                 nullptr,                         // Task input parameter
                                 settings.serialReadTaskPriority, // Priority
                                 &serialReadTaskHandle,           // Task handle
-                                settings.serialReadTaskCore);    // Core where task should run, 0=core, 1=Arduino
+                                taskCore(settings.serialReadTaskCore)); // Core where task should run
 
     if (serialWriteTaskHandle == nullptr)
         xTaskCreatePinnedToCore(serialWriteTask,                  // Function to call
@@ -170,7 +195,23 @@ void serialStart()
                                 nullptr,                          // Task input parameter
                                 settings.serialWriteTaskPriority, // Priority
                                 &serialWriteTaskHandle,           // Task handle
-                                settings.serialWriteTaskCore);    // Core where task should run, 0=core, 1=Arduino
+                                taskCore(settings.serialWriteTaskCore)); // Core where task should run
+}
+
+// True if the baud rate or UART pins differ (applied without a reboot by serialApplyUartSettings())
+bool uartSettingsDiffer(const Settings *a, const Settings *b)
+{
+    return (a->baudRate != b->baudRate) || (a->uartTxPin != b->uartTxPin) || (a->uartRxPin != b->uartRxPin);
+}
+
+// Apply a new baud rate and/or UART pins at runtime (after ATX). Buffers and tasks keep running.
+void serialApplyUartSettings()
+{
+    SerialBridge.flush();
+    int8_t rx = (uartRxPin() == PIN_UNDEFINED) ? -1 : uartRxPin();
+    int8_t tx = (uartTxPin() == PIN_UNDEFINED) ? -1 : uartTxPin();
+    SerialBridge.setPins(rx, tx);
+    SerialBridge.updateBaudRate(settings.baudRate);
 }
 
 // End serial
@@ -178,7 +219,7 @@ void serialStart()
 // Delete serial tasks
 void serialStop()
 {
-    Serial.end();
+    SerialBridge.end();
 
     if (serialReceiveBuffer != nullptr)
         free(serialReceiveBuffer);

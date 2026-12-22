@@ -65,12 +65,21 @@ class BTClassicSerial : public BTSerialInterface, public BluetoothSerial
   public:
     bool begin(const char *deviceName, bool isMaster, bool disableBLE, uint16_t rxQueueSize, uint16_t txQueueSize)
     {
-        return BluetoothSerial::begin(String(deviceName), isMaster, disableBLE, rxQueueSize, txQueueSize);
+        _running = BluetoothSerial::begin(String(deviceName), isMaster, disableBLE, rxQueueSize, txQueueSize);
+        return _running;
     }
 
     void end()
     {
+        _running = false; // Before end(): end() deletes the event group connected() waits on
         BluetoothSerial::end();
+    }
+
+    // True between a successful begin() and end(). (SPP_RUNNING is set later, asynchronously, so it cannot be
+    // used to decide whether the stack needs a begin().)
+    bool isRunning()
+    {
+        return _running;
     }
 
     // Rename without restarting the stack (a second begin() would re-run SPP init and start a second server)
@@ -82,12 +91,12 @@ class BTClassicSerial : public BTSerialInterface, public BluetoothSerial
     // Returns true if an SPP connection is open
     bool connected()
     {
-        return BluetoothSerial::connected(0);
+        return _running && BluetoothSerial::connected(0);
     }
 
     bool disconnect()
     {
-        return BluetoothSerial::disconnect();
+        return _running && BluetoothSerial::disconnect();
     }
 
     void setTimeout(unsigned long timeout)
@@ -124,6 +133,9 @@ class BTClassicSerial : public BTSerialInterface, public BluetoothSerial
     {
         BluetoothSerial::flush();
     }
+
+  private:
+    volatile bool _running = false;
 };
 
 #endif // BRIDGE_HAS_CLASSIC_BT

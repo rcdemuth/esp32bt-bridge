@@ -27,6 +27,7 @@ BTClassicSerial *bluetoothSerialSpp = nullptr;
 BTLESerial *bluetoothSerialBle = nullptr;
 
 volatile bool btLinkEvent = false;           // Set by SPP/BLE callbacks, handled by bluetoothUpdate()
+volatile bool btBusy = false;                // Stack is being restarted (connect/discover); skip state polling
 bool btSppMaster = false;                    // SPP link was opened by us to a paired unit (auto-reconnect)
 uint32_t btLastReconnectAttempt_ms = 0;      // Paired unit reconnect pacing
 volatile bool btPairingConfirmPending = false; // BT_PAIRING_CONFIRM_BUTTON: a host is waiting for the PAIR button
@@ -287,14 +288,17 @@ void bluetoothSppSecurityBeforeBegin()
 {
     if (settings.btPairingMode == BT_PAIRING_CONFIRM_BUTTON)
     {
-        // DisplayYesNo: the host shows a code, we print it and wait for the PAIR button
+        // DisplayYesNo: the host shows a code, we print it and wait for the PAIR button. The server requires an
+        // authenticated (MITM-protected) link, so a host cannot fall back to unconfirmed "Just Works".
         bluetoothSerialSpp->enableSSP(true, true);
         bluetoothSerialSpp->onConfirmRequest(btConfirmRequestCallback);
+        bluetoothSerialSpp->setServerSecurity(ESP_SPP_SEC_AUTHENTICATE | ESP_SPP_SEC_ENCRYPT | ESP_SPP_SEC_MITM);
     }
     else
     {
         // NoInputNoOutput: Secure Simple Pairing "Just Works", no prompt on modern hosts (as before)
         bluetoothSerialSpp->enableSSP(false, false);
+        bluetoothSerialSpp->setServerSecurity(ESP_SPP_SEC_NONE);
     }
     bluetoothSerialSpp->onAuthComplete(btAuthCompleteCallback);
 }
@@ -350,7 +354,7 @@ bool bluetoothSetBroadcastName(char *castName)
 #if BRIDGE_HAS_CLASSIC_BT
     if (btUsesSpp() && (bluetoothSerialSpp != nullptr))
     {
-        if (bluetoothSerialSpp->isReady(false, 0) == false)
+        if (bluetoothSerialSpp->isRunning() == false)
         {
             // Stack was stopped (pairing flows call end()): start it again as a server with the new name
             response = bluetoothSerialSpp->begin(castName, false, btActiveType == BLUETOOTH_RADIO_SPP,
@@ -496,6 +500,7 @@ bool connectToDeviceMac(uint8_t *macAddress, int maxTries)
         systemPrintf("Connecting to MAC: %s", stringMac(macAddress));
 
     ledState = LED_CONNECTING;
+    btBusy = true; // end()/begin() below delete the SPP event group that bluetoothUpdate() polls
 
     for (int x = 0; x < maxTries; x++)
     {
@@ -527,6 +532,7 @@ bool connectToDeviceMac(uint8_t *macAddress, int maxTries)
 
             btSppMaster = true;
             bluetoothState = BT_CONNECTED;
+            btBusy = false;
             return (true);
         }
     }
@@ -535,6 +541,7 @@ bool connectToDeviceMac(uint8_t *macAddress, int maxTries)
         systemPrintln("Failed to connect to paired device.");
 
     bluetoothSerialSpp->end(); // Release all resources
+    btBusy = false;
 
     return (false);
 }
@@ -547,6 +554,7 @@ bool connectToDeviceName(char *deviceName, int maxTries)
         systemPrintf("Connecting to name: %s", deviceName);
 
     ledState = LED_CONNECTING;
+    btBusy = true;
 
     for (int x = 0; x < maxTries; x++)
     {
@@ -575,6 +583,7 @@ bool connectToDeviceName(char *deviceName, int maxTries)
             if (settings.debugBluetooth == true)
                 systemPrintln("Connected!");
             btSppMaster = true;
+            btBusy = false;
             return (true);
         }
     }
@@ -583,6 +592,7 @@ bool connectToDeviceName(char *deviceName, int maxTries)
         systemPrintln("Failed to connect to paired device.");
 
     bluetoothSerialSpp->end(); // Release all resources
+    btBusy = false;
 
     return (false);
 }
@@ -642,8 +652,8 @@ void bluetoothUpdate()
         bluetoothPairingConfirm(false);
 #endif
 
-    if ((bluetoothState != BT_NOTCONNECTED) && (bluetoothState != BT_CONNECTED))
-        return; // Off or pairing
+    if ((bluetoothState == BT_OFF) || (btBusy == true))
+        return;
 
     static uint32_t lastCheck = 0;
     if ((btLinkEvent == false) && (millis() - lastCheck < 100))
@@ -655,14 +665,15 @@ void bluetoothUpdate()
     bool bleLinked = bluetoothBleConnected();
     bool linked = sppLinked || bleLinked;
 
-    if ((bluetoothState == BT_NOTCONNECTED) && linked)
+    // BT_PAIRING: the discoverable unit is waiting for the other bridge. Its connection ends pairing.
+    if (((bluetoothState == BT_NOTCONNECTED) || (bluetoothState == BT_PAIRING)) && linked)
     {
         if (settings.debugBluetooth)
             systemPrintf("BT client connected (%s%s%s)\r\n", sppLinked ? "SPP" : "",
                          (sppLinked && bleLinked) ? "+" : "", bleLinked ? "BLE" : "");
 
         // SPP-only units rename to *-Connected (BlueSMiRF behavior). Not in dual mode: BLE shares the name.
-        if ((btActiveType == BLUETOOTH_RADIO_SPP) && (btSppMaster == false))
+        if ((btActiveType == BLUETOOTH_RADIO_SPP) && (btSppMaster == false) && (bluetoothState != BT_PAIRING))
         {
             if (bluetoothSetBroadcastName(broadcastNameConnected) == false)
                 systemPrintln("An error occurred renaming Bluetooth");
@@ -679,8 +690,8 @@ void bluetoothUpdate()
         if (settings.debugBluetooth)
             systemPrintln("BT client disconnected");
 
-        // Rename the device to default broadcast name
-        if (btActiveType == BLUETOOTH_RADIO_SPP)
+        // Rename the device to default broadcast name (a unit that connected to its paired mate keeps '-Paired')
+        if ((btActiveType == BLUETOOTH_RADIO_SPP) && (btSppMaster == false))
         {
             if (bluetoothSetBroadcastName(broadcastName) == false)
                 systemPrintln("An error occurred renaming Bluetooth");
@@ -696,19 +707,35 @@ void bluetoothUpdate()
     }
 
 #if BRIDGE_HAS_CLASSIC_BT
-    // A unit paired to another bridge reconnects on its own when the link drops
-    if (btSppMaster && (bluetoothState == BT_NOTCONNECTED) && deviceIsPairedMac() &&
+    // A unit paired to another bridge reconnects on its own when the link drops (same steps as at power-up)
+    if (btSppMaster && (bluetoothState == BT_NOTCONNECTED) &&
         (millis() - btLastReconnectAttempt_ms > btReconnectInterval_ms))
     {
         if (settings.debugBluetooth)
             systemPrintln("Reconnecting to paired device");
-        ledState = LED_CONNECTING;
-        bool connected = bluetoothSerialSpp->connect(settings.btPairedMac, 0,
-                                                     (ESP_SPP_SEC_ENCRYPT | ESP_SPP_SEC_AUTHENTICATE),
-                                                     ESP_SPP_ROLE_MASTER, settings.btConnectTimeoutMs);
-        btLastReconnectAttempt_ms = millis();
-        if (connected == false)
+
+        bool connected = false;
+        if (deviceIsPairedMac())
+            connected = connectToDeviceMac(settings.btPairedMac, 1);
+        else if (deviceIsPairedName())
+            connected = connectToDeviceName(settings.btPairedName, 1);
+
+        if (connected == true)
+        {
+            bluetoothStartTasks(); // Re-register the SPP callback on the restarted stack
+            bluetoothSetBroadcastName(broadcastNamePaired);
+            bluetoothState = BT_CONNECTED;
+            ledState = LED_CONNECTED;
+        }
+        else
+        {
+            // connectToDevice*() released the stack: listen again so the mate can reach us
+            bluetoothSetBroadcastName(broadcastNamePaired);
+            bluetoothStartTasks();
+            bluetoothState = BT_NOTCONNECTED;
             ledState = LED_NOTCONNECTED;
+        }
+        btLastReconnectAttempt_ms = millis();
         btLinkEvent = true; // Re-evaluate state now
     }
 #endif
@@ -719,6 +746,8 @@ void bluetoothUpdate()
 void bluetoothDisconnectAll()
 {
 #ifdef COMPILE_BT
+    if (bluetoothBleConnected())
+        bluetoothSerialBle->flush(); // Deliver the "OK" (waits at most 1 s)
 #if BRIDGE_HAS_CLASSIC_BT
     if (bluetoothSppConnected())
         bluetoothSerialSpp->disconnect();
@@ -857,22 +886,18 @@ int bluetoothWrite(const uint8_t *buffer, int length)
     bool sppLinked = bluetoothSppConnected();
     bool bleLinked = bluetoothBleConnected();
 
-    if (btActiveType == BLUETOOTH_RADIO_SPP_AND_BLE)
+    if (sppLinked && bleLinked)
     {
+        // Both clients: SPP sets the pace. BLE takes what fits in its buffer right now; if it falls behind by more
+        // than its TX buffer (btTxSize), the excess is dropped for BLE only (bleDroppedBytes, shown by ATI).
         int written = 0;
 #if BRIDGE_HAS_CLASSIC_BT
-        if (sppLinked)
-            written = bluetoothWriteAll(bluetoothSerialSpp, buffer, length);
+        written = bluetoothWriteAll(bluetoothSerialSpp, buffer, length);
 #endif
-        if (bleLinked)
-        {
-            int bleWritten = bluetoothSerialBle->write(buffer, length);
-            if (bleWritten < length)
-                bleDroppedBytes += length - bleWritten;
-            if (bleWritten > written)
-                written = bleWritten;
-        }
-        return written;
+        int bleWritten = bluetoothSerialBle->BleNusSerial::write(buffer, length, 0);
+        if (bleWritten < length)
+            bleDroppedBytes += length - bleWritten;
+        return (written > bleWritten) ? written : bleWritten;
     }
 
 #if BRIDGE_HAS_CLASSIC_BT
@@ -1128,6 +1153,7 @@ void becomeDiscoverable()
     connectFadeAmount = startingFadeAmount;
     ledState = LED_DISCOVERABLE;
 
+    btBusy = true; // The stack restarts below
     bluetoothSerialSpp->end();
 
     char broadcastNamePairing[50] = "";
@@ -1139,6 +1165,10 @@ void becomeDiscoverable()
 
     // Move to passive mode with buffers
     bluetoothSetBroadcastName(broadcastNamePairing);
+
+    // The SPP callback and bridge tasks must exist so the other bridge's connection ends pairing (bluetoothUpdate)
+    bluetoothStartTasks();
+    btBusy = false;
 
     if (settings.debugBluetooth == true)
         systemPrintf("Device now discoverable as %s\r\n", broadcastNamePairing);

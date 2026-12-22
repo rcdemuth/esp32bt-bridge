@@ -62,7 +62,9 @@ bool BleNusSerial::begin(const char *deviceName, size_t rxBufferSize, size_t txB
         _txStream = createStream(txBufferSize, &_txStorage, &_txControl);
     if (_writeMutex == nullptr)
         _writeMutex = xSemaphoreCreateMutex();
-    if ((_rxStream == nullptr) || (_txStream == nullptr) || (_writeMutex == nullptr))
+    if (_advertisingMutex == nullptr)
+        _advertisingMutex = xSemaphoreCreateMutex();
+    if ((_rxStream == nullptr) || (_txStream == nullptr) || (_writeMutex == nullptr) || (_advertisingMutex == nullptr))
     {
         log_e("BLE buffer allocation failed");
         return false;
@@ -97,7 +99,17 @@ bool BleNusSerial::begin(const char *deviceName, size_t rxBufferSize, size_t txB
         _txCharacteristic->addDescriptor(_txCccd);
 
         _service->start();
+
+        BLEAdvertising *advertising = BLEDevice::getAdvertising();
+        advertising->addServiceUUID(BLE_NUS_SERVICE_UUID); // Once: addServiceUUID appends to a list
+        advertising->setScanResponse(true); // Name goes in the scan response; the 128-bit UUID fills the advert
+        advertising->setMinPreferred(BLE_NUS_CONN_INTERVAL_MIN);
+        advertising->setMaxPreferred(BLE_NUS_CONN_INTERVAL_MAX);
     }
+
+    // A previous TX task (end() then begin()) must be gone before starting another
+    for (int x = 0; x < 200 && _taskRunning; x++)
+        vTaskDelay(pdMS_TO_TICKS(5));
 
     _connected = false;
     _congested = false;
@@ -119,14 +131,13 @@ bool BleNusSerial::begin(const char *deviceName, size_t rxBufferSize, size_t txB
     return true;
 }
 
+// Called from the loop/command tasks (setName) and the Bluetooth task (onDisconnect)
 void BleNusSerial::startAdvertising()
 {
-    BLEAdvertising *advertising = BLEDevice::getAdvertising();
-    advertising->addServiceUUID(BLE_NUS_SERVICE_UUID);
-    advertising->setScanResponse(true); // Name goes in the scan response; the 128-bit UUID fills the advert
-    advertising->setMinPreferred(BLE_NUS_CONN_INTERVAL_MIN);
-    advertising->setMaxPreferred(BLE_NUS_CONN_INTERVAL_MAX);
-    BLEDevice::startAdvertising();
+    if (xSemaphoreTake(_advertisingMutex, pdMS_TO_TICKS(500)) != pdTRUE)
+        return;
+    BLEDevice::startAdvertising(); // Rebuilds the advertising data (name, NUS UUID) and starts
+    xSemaphoreGive(_advertisingMutex);
 }
 
 void BleNusSerial::end()
@@ -135,7 +146,11 @@ void BleNusSerial::end()
         return;
 
     disconnect();
-    BLEDevice::stopAdvertising();
+    if (xSemaphoreTake(_advertisingMutex, pdMS_TO_TICKS(500)) == pdTRUE)
+    {
+        BLEDevice::stopAdvertising();
+        xSemaphoreGive(_advertisingMutex);
+    }
 
     _started = false; // TX task exits its loop
     for (int x = 0; x < 200 && _taskRunning; x++)
@@ -152,7 +167,11 @@ bool BleNusSerial::setName(const char *deviceName)
     if (!_connected)
     {
         // Advertising data is built when advertising starts, so restart it to publish the new name
-        BLEDevice::stopAdvertising();
+        if (xSemaphoreTake(_advertisingMutex, pdMS_TO_TICKS(500)) == pdTRUE)
+        {
+            BLEDevice::stopAdvertising();
+            xSemaphoreGive(_advertisingMutex);
+        }
         startAdvertising();
     }
     return true;
@@ -263,6 +282,11 @@ size_t BleNusSerial::write(uint8_t value)
 
 size_t BleNusSerial::write(const uint8_t *buffer, size_t size)
 {
+    return write(buffer, size, _writeTimeoutMs);
+}
+
+size_t BleNusSerial::write(const uint8_t *buffer, size_t size, uint32_t timeoutMs)
+{
     if (!connected() || (buffer == nullptr) || (size == 0))
         return 0;
 
@@ -273,7 +297,7 @@ size_t BleNusSerial::write(const uint8_t *buffer, size_t size)
     if (subscribed())
     {
         // Backpressure: wait for space. Returns what fit before the timeout.
-        accepted = xStreamBufferSend(_txStream, buffer, size, pdMS_TO_TICKS(_writeTimeoutMs));
+        accepted = xStreamBufferSend(_txStream, buffer, size, pdMS_TO_TICKS(timeoutMs));
     }
     else
     {
@@ -317,13 +341,18 @@ void BleNusSerial::txTask()
     {
         if (_resetTx)
         {
-            // Link dropped: data queued for the old central is discarded
+            // Link dropped: data queued for the old central is discarded. Hold the write lock so no writer is
+            // inside xStreamBufferSend() during the reset.
             packetLength = 0;
-            if (xStreamBufferReset(_txStream) == pdPASS)
-                _resetTx = false;
-            else
+            if (xSemaphoreTake(_writeMutex, 0) == pdTRUE)
             {
-                vTaskDelay(pdMS_TO_TICKS(5)); // A writer is still blocked, it times out shortly
+                if (xStreamBufferReset(_txStream) == pdPASS)
+                    _resetTx = false;
+                xSemaphoreGive(_writeMutex);
+            }
+            if (_resetTx)
+            {
+                vTaskDelay(pdMS_TO_TICKS(5)); // A writer is still waiting for space, it times out shortly
                 continue;
             }
         }
@@ -402,6 +431,8 @@ void BleNusSerial::onConnect(BLEServer *server, esp_ble_gatts_cb_param_t *param)
     memcpy(_peer, param->connect.remote_bda, sizeof(_peer));
     _mtu = DEFAULT_ATT_MTU;
     _congested = false;
+    if (_txCccd != nullptr)
+        _txCccd->setNotifications(false); // BLE2902 keeps the last central's value; wait for this one to subscribe
     _connected = true;
     connectCount++;
 
@@ -411,7 +442,7 @@ void BleNusSerial::onConnect(BLEServer *server, esp_ble_gatts_cb_param_t *param)
     esp_ble_gap_set_pkt_data_len(_peer, BLE_NUS_DATA_LENGTH);
 #if defined(CONFIG_BT_BLE_50_FEATURES_SUPPORTED)
     // Bluetooth 5 chips (S3, C3, C6): prefer the 2M PHY, fall back to 1M
-    esp_ble_gap_set_preferred_phy(_peer, ESP_BLE_GAP_NO_PREFER_TRANSMIT_PHY | ESP_BLE_GAP_NO_PREFER_RECEIVE_PHY,
+    esp_ble_gap_set_preferred_phy(_peer, 0, // 0 = use the TX/RX masks below
                                   ESP_BLE_GAP_PHY_1M_PREF_MASK | ESP_BLE_GAP_PHY_2M_PREF_MASK,
                                   ESP_BLE_GAP_PHY_1M_PREF_MASK | ESP_BLE_GAP_PHY_2M_PREF_MASK,
                                   ESP_BLE_GAP_PHY_OPTIONS_NO_PREF);
@@ -427,9 +458,11 @@ void BleNusSerial::onDisconnect(BLEServer *server, esp_ble_gatts_cb_param_t *par
     _congested = false;
     _mtu = DEFAULT_ATT_MTU;
     _resetTx = true;
+    if (_txCccd != nullptr)
+        _txCccd->setNotifications(false);
 
     if (_started)
-        BLEDevice::startAdvertising(); // Let the next central find us
+        startAdvertising(); // Let the next central find us
 
     if (_connectCallback != nullptr)
         _connectCallback(false);

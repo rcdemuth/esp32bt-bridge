@@ -199,16 +199,17 @@ void otaPullCallback(int bytesWritten, int totalLength)
 void otaDisplayPercentage(int bytesWritten, int totalLength, bool alwaysDisplay)
 {
     static int previousPercent = -1;
-    int percent = 100 * bytesWritten / totalLength;
+    if (totalLength <= 0)
+        return;
+    int percent = (int)((100LL * bytesWritten) / totalLength);
     if (alwaysDisplay || (percent != previousPercent))
     {
         // Indicate progress
-        int barWidthInCharacters = 20; // Width of progress bar, ie [###### % complete
-        long portionSize = totalLength / barWidthInCharacters;
+        const int barWidthInCharacters = 20; // Width of progress bar, ie [###### % complete
+        int barWidth = (int)(((long long)bytesWritten * barWidthInCharacters) / totalLength);
 
         // Indicate progress
         systemPrint("\r\n[");
-        int barWidth = bytesWritten / portionSize;
         for (int x = 0; x < barWidth; x++)
             systemPrint("=");
         systemPrintf(" %d%%", percent);

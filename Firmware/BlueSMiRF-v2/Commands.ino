@@ -222,7 +222,7 @@ bool commandAT(const char *commandString)
         case ('X'): // ATX - Exit command mode
             wifiStop();
             btPrintEchoExit = true; // Force exit command mode
-            if (uartSettingsDiffer(&settings, &tempSettings))
+            if (uartSettingsDiffer(&tempSettings))
                 uartReconfigureRequest = true; // New baud rate / pins take effect now that command mode is done
             settings = tempSettings; // Apply user's modifications
 

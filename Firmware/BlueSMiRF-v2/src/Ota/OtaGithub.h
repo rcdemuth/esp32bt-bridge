@@ -42,6 +42,7 @@ enum Result
     OTA_WRITE_ERROR,
     OTA_SIZE_MISMATCH,
     OTA_HASH_MISMATCH,
+    OTA_BAD_MANIFEST,
 };
 
 inline const char *resultText(Result result)
@@ -64,6 +65,8 @@ inline const char *resultText(Result result)
         return "Downloaded size does not match the manifest";
     case OTA_HASH_MISMATCH:
         return "SHA-256 does not match the manifest, update discarded";
+    case OTA_BAD_MANIFEST:
+        return "Manifest entry has a malformed SHA256 value";
     }
     return "Unknown";
 }
@@ -82,6 +85,9 @@ inline void prepareHttp(HTTPClient &http)
 {
     http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS); // GitHub release URLs redirect (302)
     http.setRedirectLimit(5);
+    // GitHub redirects from github.com to release-assets.githubusercontent.com. With reuse on, core 3.0.7's
+    // HTTPClient keeps the github.com TLS socket open and sends the next request over it.
+    http.setReuse(false);
     http.setTimeout(15000);
     http.setUserAgent("esp32bt-bridge");
 }
@@ -123,8 +129,8 @@ inline Result fetchManifest(const char *manifestUrl, const char *boardId, Releas
         release.url = url;
         release.sha256 = (const char *)(config["SHA256"] | "");
         release.sha256.toLowerCase();
-        if (!bridge::isSha256Hex(release.sha256.c_str()))
-            release.sha256 = "";
+        if ((release.sha256.length() > 0) && !bridge::isSha256Hex(release.sha256.c_str()))
+            return OTA_BAD_MANIFEST; // Present but unusable: refuse rather than skip the check
         release.size = config["Size"] | -1;
         return OTA_OK;
     }

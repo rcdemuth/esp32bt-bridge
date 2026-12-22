@@ -115,6 +115,13 @@ void ButtonCheckTask(void *e)
                     // Clear any paired MAC (all six bytes: deviceIsPairedMac() checks every byte)
                     memset(settings.btPairedMac, 0, sizeof(settings.btPairedMac));
 
+                    // Pairing runs Classic only. If the unit is set for SPP+BLE, reboot to start both radios.
+                    if (settings.btType != btActiveType)
+                    {
+                        recordSystemSettings();
+                        ESP.restart();
+                    }
+
                     // Restart radio
                     bluetoothBegin();
                 }

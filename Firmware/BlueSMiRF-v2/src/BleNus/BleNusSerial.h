@@ -110,6 +110,8 @@ class BleNusSerial : public Stream, public BLEServerCallbacks, public BLECharact
     }
     size_t write(uint8_t value) override;
     size_t write(const uint8_t *buffer, size_t size) override;
+    // As write(), but waits at most timeoutMs for buffer space (0 = take what fits now)
+    size_t write(const uint8_t *buffer, size_t size, uint32_t timeoutMs);
     void flush() override; // Wait (max 1 s) until the TX buffer is empty or the link drops
 
     // Statistics since begin()
@@ -153,6 +155,7 @@ class BleNusSerial : public Stream, public BLEServerCallbacks, public BLECharact
     StaticStreamBuffer_t _rxControl;
     StaticStreamBuffer_t _txControl;
     SemaphoreHandle_t _writeMutex = nullptr;
+    SemaphoreHandle_t _advertisingMutex = nullptr; // BLEAdvertising::start() is not reentrant
     TaskHandle_t _txTaskHandle = nullptr;
 
     BleNusConnectCallback _connectCallback = nullptr;

@@ -33,6 +33,9 @@
   * connect(remoteName, scanTimeoutMs) and connect(remoteAddress, ..., connectTimeoutMs).
     A timeout of 0 keeps the library defaults (SCAN_TIMEOUT / READY_TIMEOUT).
   * Compile only where Classic Bluetooth exists (CONFIG_BT_CLASSIC_ENABLED, original ESP32).
+  * "RX Full" message goes to log_e instead of Serial.printf (Serial is the bridged UART).
+  * setServerSecurity(): SPP server security mask (RTK Everywhere hard-codes ESP_SPP_SEC_NONE).
+  * deleteAllBondedDevices(): initialize dev_num before esp_bt_gap_get_bond_device_list().
 */
 
 #include "freertos/FreeRTOS.h"
@@ -132,6 +135,7 @@ static BTAdvertisedDeviceCb advertisedDeviceCb = nullptr;
 
 static bool _aclConnected;
 static uint8_t _aclAddress[ESP_BD_ADDR_LEN];
+static esp_spp_sec_t _srv_sec_mask = ESP_SPP_SEC_NONE; // esp32bt-bridge: SPP server security
 
 // _spp_event_group
 #define SPP_RUNNING 0x01
@@ -329,7 +333,7 @@ static void esp_spp_cb(esp_spp_cb_event_t event, esp_spp_cb_param_t *param)
         esp_bt_gap_set_scan_mode(ESP_BT_SCAN_MODE_CONNECTABLE_DISCOVERABLE);
 #endif
         log_i("ESP_SPP_INIT_EVT: %s: start", _isMaster ? "master" : "slave");
-        esp_spp_start_srv(ESP_SPP_SEC_NONE, _isMaster ? ESP_SPP_ROLE_MASTER : ESP_SPP_ROLE_SLAVE, 0, _spp_server_name);
+        esp_spp_start_srv(_srv_sec_mask, _isMaster ? ESP_SPP_ROLE_MASTER : ESP_SPP_ROLE_SLAVE, 0, _spp_server_name);
         xEventGroupSetBits(_spp_event_group, SPP_RUNNING);
         break;
 
@@ -454,7 +458,8 @@ static void esp_spp_cb(esp_spp_cb_event_t event, esp_spp_cb_param_t *param)
             {
                 if (xQueueSend(_spp_rx_queue, param->data_ind.data + i, (TickType_t)0) != pdTRUE)
                 {
-                    Serial.printf("BluetoothSerial RX Full! Discarding %u bytes\r\n", param->data_ind.len - i);
+                    // esp32bt-bridge: log_e, not Serial.printf. Serial is the bridged UART on every supported board.
+                    log_e("BluetoothSerial RX Full! Discarding %u bytes", param->data_ind.len - i);
                     break;
                 }
             }
@@ -1230,6 +1235,12 @@ void BluetoothSerial::confirmReply(boolean confirm)
     esp_bt_gap_ssp_confirm_reply(current_bd_addr, confirm);
 }
 
+// esp32bt-bridge: security required by the SPP server (call before begin). ESP_SPP_SEC_NONE = library default.
+void BluetoothSerial::setServerSecurity(esp_spp_sec_t secMask)
+{
+    _srv_sec_mask = secMask;
+}
+
 esp_err_t BluetoothSerial::register_callback(esp_spp_cb_t callback)
 {
     custom_spp_callback = callback;
@@ -1759,7 +1770,7 @@ void BluetoothSerial::deleteAllBondedDevices()
     }
     // uint8_t dev_list [20][6];
 
-    int dev_num;
+    int dev_num = expected_dev_num; // esp32bt-bridge: in/out parameter, was uninitialized
     ret = esp_bt_gap_get_bond_device_list(&dev_num, dev_list);
     log_d("esp_bt_gap_get_bond_device_list ret = %d", ret);
     if (ret == ESP_OK)

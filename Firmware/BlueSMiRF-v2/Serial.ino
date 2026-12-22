@@ -143,6 +143,7 @@ void serialStart()
     int8_t rx = (uartRxPin() == PIN_UNDEFINED) ? -1 : uartRxPin();
     int8_t tx = (uartTxPin() == PIN_UNDEFINED) ? -1 : uartTxPin();
     SerialBridge.begin(settings.baudRate, SERIAL_8N1, rx, tx); // Restart serial at correct baud rate and pins
+    uartRecordActive();
 
     // Reduce threshold value above which RX FIFO full interrupt is generated
     // Allows more time between when the UART interrupt occurs and when the FIFO buffer overruns
@@ -198,20 +199,39 @@ void serialStart()
                                 taskCore(settings.serialWriteTaskCore)); // Core where task should run
 }
 
-// True if the baud rate or UART pins differ (applied without a reboot by serialApplyUartSettings())
-bool uartSettingsDiffer(const Settings *a, const Settings *b)
+// UART configuration currently applied (baud rate and pins can change at runtime)
+int uartActiveBaud = 0;
+uint8_t uartActiveTxSetting = PIN_SETTING_DEFAULT;
+uint8_t uartActiveRxSetting = PIN_SETTING_DEFAULT;
+
+void uartRecordActive()
 {
-    return (a->baudRate != b->baudRate) || (a->uartTxPin != b->uartTxPin) || (a->uartRxPin != b->uartRxPin);
+    uartActiveBaud = settings.baudRate;
+    uartActiveTxSetting = settings.uartTxPin;
+    uartActiveRxSetting = settings.uartRxPin;
+}
+
+// True if these settings ask for a different baud rate or UART pins than the ones running now
+bool uartSettingsDiffer(const Settings *requested)
+{
+    return (requested->baudRate != uartActiveBaud) || (requested->uartTxPin != uartActiveTxSetting) ||
+           (requested->uartRxPin != uartActiveRxSetting);
 }
 
 // Apply a new baud rate and/or UART pins at runtime (after ATX). Buffers and tasks keep running.
 void serialApplyUartSettings()
 {
+    // Let the "OK" from ATX leave at the old baud rate first
+    for (int x = 0; x < 500 && availableTXBytes() > 0; x++)
+        delay(1);
     SerialBridge.flush();
+    delay(10);
+
     int8_t rx = (uartRxPin() == PIN_UNDEFINED) ? -1 : uartRxPin();
     int8_t tx = (uartTxPin() == PIN_UNDEFINED) ? -1 : uartTxPin();
     SerialBridge.setPins(rx, tx);
     SerialBridge.updateBaudRate(settings.baudRate);
+    uartRecordActive();
 }
 
 // End serial

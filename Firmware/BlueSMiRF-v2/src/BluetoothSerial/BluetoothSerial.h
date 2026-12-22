@@ -55,6 +55,7 @@ public:
   void setTimeout(int timeoutMS);
   void onData(BluetoothSerialDataCb cb);
   esp_err_t register_callback(esp_spp_cb_t callback);
+  void setServerSecurity(esp_spp_sec_t secMask);  // esp32bt-bridge
 
 #ifdef CONFIG_BT_SSP_ENABLED
   void onConfirmRequest(ConfirmRequestCb cb);

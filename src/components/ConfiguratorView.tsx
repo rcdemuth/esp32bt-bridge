@@ -16,7 +16,10 @@ import { blueSmiRFInstance } from '../core/blueSmiRFEngine';
 import {
   BlueSMiRFSettings,
   SUPPORTED_BAUD_RATES,
-  DEFAULT_SETTINGS
+  DEFAULT_SETTINGS,
+  BRIDGE_BOARDS,
+  PIN_DEFAULT,
+  PIN_NONE
 } from '../types/bluesmirf';
 
 interface ConfiguratorViewProps {
@@ -27,6 +30,10 @@ export const ConfiguratorView: React.FC<ConfiguratorViewProps> = ({ onApplied })
   const [current, setCurrent] = useState<BlueSMiRFSettings>(blueSmiRFInstance.getSettings());
   const [form, setForm] = useState<BlueSMiRFSettings>(blueSmiRFInstance.getSettings());
   const [copied, setCopied] = useState(false);
+  const [boardId, setBoardId] = useState<string>('bluesmirf-v2');
+  const board = BRIDGE_BOARDS.find(b => b.id === boardId) ?? BRIDGE_BOARDS[0];
+  // Classic Bluetooth (SPP) exists only on the original ESP32. On S3/C3/C6 only BLE (1) and Off (2) are valid.
+  const sppAllowed = board.hasClassicBt;
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
 
   useEffect(() => {
@@ -50,6 +57,7 @@ export const ConfiguratorView: React.FC<ConfiguratorViewProps> = ({ onApplied })
 
     if (form.btNickname !== current.btNickname) lines.push(`AT-BluetoothNickname=${form.btNickname}`);
     if (form.btType !== current.btType) lines.push(`AT-BluetoothType=${form.btType}`);
+    if (form.btPairingMode !== current.btPairingMode) lines.push(`AT-BluetoothPairingMode=${form.btPairingMode}`);
     if (form.btPairedMac !== current.btPairedMac) lines.push(`AT-BluetoothPairedMac=${form.btPairedMac}`);
     if (form.btPairedName !== current.btPairedName) lines.push(`AT-BluetoothPairedName=${form.btPairedName}`);
     if (form.btPin !== current.btPin) lines.push(`AT-BluetoothPin=${form.btPin}`);
@@ -65,6 +73,12 @@ export const ConfiguratorView: React.FC<ConfiguratorViewProps> = ({ onApplied })
     if (form.serialPartialFrameTimeoutMs !== current.serialPartialFrameTimeoutMs) lines.push(`AT-PartialFrameTimeoutMs=${form.serialPartialFrameTimeoutMs}`);
     if (form.rtsStartSendingPercent !== current.rtsStartSendingPercent) lines.push(`AT-RtsStartSendingPercent=${form.rtsStartSendingPercent}`);
     if (form.rtsStopSendingPercent !== current.rtsStopSendingPercent) lines.push(`AT-RtsStopSendingPercent=${form.rtsStopSendingPercent}`);
+    if (!board.pinsFixed) {
+      if (form.uartTxPin !== current.uartTxPin) lines.push(`AT-UartTxPin=${form.uartTxPin}`);
+      if (form.uartRxPin !== current.uartRxPin) lines.push(`AT-UartRxPin=${form.uartRxPin}`);
+      if (form.ctsPin !== current.ctsPin) lines.push(`AT-CtsPin=${form.ctsPin}`);
+      if (form.rtsPin !== current.rtsPin) lines.push(`AT-RtsPin=${form.rtsPin}`);
+    }
 
     if (form.escapeCharacter !== current.escapeCharacter) lines.push(`AT-EscapeCharacter=${form.escapeCharacter}`);
     if (form.maxEscapeCharacters !== current.maxEscapeCharacters) lines.push(`AT-EscapeCharacterCount=${form.maxEscapeCharacters}`);
@@ -183,17 +197,62 @@ export const ConfiguratorView: React.FC<ConfiguratorViewProps> = ({ onApplied })
             </div>
 
             <div>
+              <label className="block text-slate-300 font-medium mb-1">Board</label>
+              <select
+                value={boardId}
+                onChange={e => {
+                  const next = BRIDGE_BOARDS.find(b => b.id === e.target.value) ?? BRIDGE_BOARDS[0];
+                  setBoardId(next.id);
+                  // BLE-only chips cannot run SPP or SPP+BLE
+                  if (!next.hasClassicBt && (form.btType === 0 || form.btType === 3)) handleChange('btType', 1);
+                }}
+                className="w-full bg-slate-950 border border-slate-800 rounded px-2.5 py-1.5 font-mono text-slate-200 focus:outline-none focus:border-red-500"
+              >
+                {BRIDGE_BOARDS.map(b => (
+                  <option key={b.id} value={b.id}>
+                    {b.name} ({b.chip}{b.hasClassicBt ? '' : ', BLE only'})
+                  </option>
+                ))}
+              </select>
+              <span className="text-[10px] text-slate-500">UART: {board.uart}. Firmware build target: {board.id}</span>
+            </div>
+
+            <div>
               <label className="block text-slate-300 font-medium mb-1">Radio Protocol</label>
               <select
                 value={form.btType}
                 onChange={e => handleChange('btType', parseInt(e.target.value, 10) as any)}
                 className="w-full bg-slate-950 border border-slate-800 rounded px-2.5 py-1.5 font-mono text-slate-200 focus:outline-none focus:border-red-500"
               >
-                <option value={0}>0 - Serial Port Profile (SPP - Classic)</option>
-                <option value={1}>1 - Bluetooth Low Energy (BLE)</option>
+                <option value={3} disabled={!sppAllowed}>3 - SPP + BLE at the same time{sppAllowed ? ' (default)' : ' (needs ESP32)'}</option>
+                <option value={0} disabled={!sppAllowed}>0 - Serial Port Profile (SPP - Classic){sppAllowed ? '' : ' (needs ESP32)'}</option>
+                <option value={1}>1 - Bluetooth Low Energy (BLE){sppAllowed ? '' : ' (default)'}</option>
                 <option value={2}>2 - Radio Off</option>
               </select>
               <span className="text-[10px] text-slate-500">AT-BluetoothType</span>
+              {!sppAllowed && (
+                <div className="mt-1.5 p-2 rounded border border-amber-800 bg-amber-950/40 text-amber-300 text-[10px] flex gap-1.5">
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                  <span>
+                    The {board.chip} has no Classic Bluetooth, so this build is BLE only (Nordic UART Service).
+                    Phones and BLE apps work; Windows Bluetooth COM ports (SPP) do not.
+                  </span>
+                </div>
+              )}
+            </div>
+
+            <div>
+              <label className="block text-slate-300 font-medium mb-1">SPP Pairing Mode</label>
+              <select
+                value={form.btPairingMode}
+                disabled={!sppAllowed}
+                onChange={e => handleChange('btPairingMode', parseInt(e.target.value, 10))}
+                className="w-full bg-slate-950 border border-slate-800 rounded px-2.5 py-1.5 font-mono text-slate-200 focus:outline-none focus:border-red-500 disabled:opacity-50"
+              >
+                <option value={0}>0 - Just Works + legacy PIN (default)</option>
+                <option value={1}>1 - Confirm the 6-digit code with the PAIR button</option>
+              </select>
+              <span className="text-[10px] text-slate-500">AT-BluetoothPairingMode (Classic only)</span>
             </div>
 
             <div>
@@ -294,8 +353,34 @@ export const ConfiguratorView: React.FC<ConfiguratorViewProps> = ({ onApplied })
                   </option>
                 ))}
               </select>
-              <span className="text-[10px] text-slate-500">AT-SerialSpeed (up to 921600 bps)</span>
+              <span className="text-[10px] text-slate-500">AT-SerialSpeed (any rate 300 to 5,000,000; applied on ATX)</span>
             </div>
+
+            {!board.pinsFixed && (
+              <div className="grid grid-cols-2 gap-2">
+                {([
+                  ['uartTxPin', 'UART TX pin', 'AT-UartTxPin'],
+                  ['uartRxPin', 'UART RX pin', 'AT-UartRxPin'],
+                  ['ctsPin', 'CTS pin', 'AT-CtsPin'],
+                  ['rtsPin', 'RTS pin', 'AT-RtsPin'],
+                ] as const).map(([field, label, cmd]) => (
+                  <div key={field}>
+                    <label className="block text-slate-300 font-medium mb-1">{label}</label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={255}
+                      value={form[field]}
+                      onChange={e => handleChange(field, parseInt(e.target.value, 10) || 0)}
+                      className="w-full bg-slate-950 border border-slate-800 rounded px-2 py-1.5 font-mono text-slate-200 focus:outline-none focus:border-red-500"
+                    />
+                    <span className="text-[10px] text-slate-500">
+                      {cmd} ({form[field] === PIN_DEFAULT ? 'board default' : form[field] === PIN_NONE ? 'not used' : `GPIO${form[field]}`})
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
 
             <div className="p-3 bg-slate-950/60 rounded-lg border border-slate-800 space-y-2">
               <label className="flex items-center justify-between cursor-pointer">
@@ -308,7 +393,7 @@ export const ConfiguratorView: React.FC<ConfiguratorViewProps> = ({ onApplied })
                 />
               </label>
               <span className="text-[10px] text-slate-500 block">
-                AT-FlowControl (CTS pin 2 / RTS pin 6)
+                AT-FlowControl ({board.pinsFixed ? 'BlueSMiRF CTS GPIO19 / RTS GPIO22' : 'set CTS/RTS pins above'})
               </span>
 
               {form.flowControl && (

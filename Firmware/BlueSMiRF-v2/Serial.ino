@@ -82,9 +82,11 @@ void serialAddToOutputBuffer(uint8_t data)
     // Make sure there is enough room in the buffer
     if ((serialTxBufferSize - availableTXBytes()) < 32)
     {
-        // Print direct to serial port, don't use systemPrintf
-        SerialBridge.printf("\r\nserialTransmitBuffer overflow! sizeof(serialTransmitBuffer): %d availableTXBytes(): %d\r\n",
-                      serialTxBufferSize, availableTXBytes());
+        // The message goes into the user's data stream, so only with AT-DebugSerial=1. ATI shows the count.
+        if (settings.debugSerial == true)
+            SerialBridge.printf("\r\nserialTransmitBuffer overflow! sizeof(serialTransmitBuffer): %d availableTXBytes(): %d\r\n",
+                                serialTxBufferSize, availableTXBytes());
+        bufferOverruns++;
     }
 
     // Add this byte to the serial output buffer
@@ -120,6 +122,13 @@ uint32_t serialBufferSize(uint32_t requested, uint32_t noPsramLimit)
     return requested;
 }
 
+// UART event task: count lost received bytes
+void serialReceiveErrorCallback(hardwareSerial_error_t error)
+{
+    if ((error == UART_FIFO_OVF_ERROR) || (error == UART_BUFFER_FULL_ERROR))
+        bufferOverruns++;
+}
+
 // Restart serial port at user setting baud rate
 // Malloc the Tx and Rx buffers
 // Calculate RTS thresholds
@@ -144,6 +153,9 @@ void serialStart()
     int8_t tx = (uartTxPin() == PIN_UNDEFINED) ? -1 : uartTxPin();
     SerialBridge.begin(settings.baudRate, SERIAL_8N1, rx, tx); // Restart serial at correct baud rate and pins
     uartRecordActive();
+
+    // Count UART receive overflows (hardware FIFO or driver buffer full = bytes lost). Shown by ATI.
+    SerialBridge.onReceiveError(serialReceiveErrorCallback);
 
     // Reduce threshold value above which RX FIFO full interrupt is generated
     // Allows more time between when the UART interrupt occurs and when the FIFO buffer overruns

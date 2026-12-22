@@ -158,7 +158,9 @@ build_board() {
   mkdir -p "$work" "$out"
 
   # The core copies <build.path>/partitions.csv only if it does not exist, so placing ours there selects it
-  # without modifying the installed core.
+  # without modifying the installed core. A partitions.csv in the sketch folder (Arduino IDE instructions) would
+  # override it for every board.
+  [[ -f "$SKETCH/partitions.csv" ]] && die "Remove $SKETCH/partitions.csv: it overrides the per-board partition table"
   cp "$PARTITIONS_CSV" "$work/partitions.csv"
 
   # Core 3.x keeps "-MMD -c" in compiler.cpp.extra_flags (platform.txt), so it must stay at the front

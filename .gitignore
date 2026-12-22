@@ -273,3 +273,4 @@ Icon
 /build/
 /.build-cache/
 /.tools/
+/Firmware/BlueSMiRF-v2/partitions.csv

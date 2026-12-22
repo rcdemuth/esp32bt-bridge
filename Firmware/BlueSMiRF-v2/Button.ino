@@ -86,50 +86,41 @@ void ButtonCheckTask(void *e)
                     if (settings.debugBluetooth == true)
                         systemPrintln("Button initiated pairing");
 
-                    // You can't pair if radio is off or in BLE mode
-                    if (settings.btType == BLUETOOTH_RADIO_OFF)
+                    if (btUsesSpp() == false)
                     {
-                        // Fall through and continue task
-                    }
-                    else if (settings.btType == BLUETOOTH_RADIO_BLE)
-                    {
-                        if (settings.debugBluetooth == true)
+                        if ((settings.debugBluetooth == true) && (btActiveType == BLUETOOTH_RADIO_BLE))
                             systemPrintln("Button pairing not supported in BLE mode.");
 
                         // Reset LED state
                         if (bluetoothState == BT_CONNECTED)
                             ledState = LED_CONNECTED;
-
-                        // Fall through and continue task
+                        else if (bluetoothState == BT_NOTCONNECTED)
+                            ledState = LED_NOTCONNECTED;
                     }
                     else
-                    {
-                        if (bluetoothConnected() == true)
-                        {
-                            // We can't initiate a discovery after the Bluetooth stack has connected
-                            // See issue: https://github.com/espressif/arduino-esp32/issues/8448
-                            // Workaround is to set a flag and reset
-
-                            if (settings.debugBluetooth == true)
-                            {
-                                systemPrintln("Reset for pairing work around");
-                                delay(50); // Allow print to finish
-                            }
-                            settings.btPairOnStartup = true;
-                            recordSystemSettings();
-                            ESP.restart();
-                        }
-
-                        bluetoothBeginPairing();
-                    }
+                        bluetoothRequestPairing();
                 }
+#if defined(COMPILE_BT) && BRIDGE_HAS_CLASSIC_BT
+                else if (btPairingConfirmPending == true)
+                {
+                    // Short press accepts a pending pairing code (AT-BluetoothPairingMode=1)
+                    bluetoothPairingConfirm(true);
+                }
+#endif
                 else if (bluetoothState == BT_PAIRING)
                 {
                     if (settings.debugBluetooth == true)
                         systemPrintln("Exit bluetooth pairing. Return to normal BT passive mode.");
 
-                    // Clear any paired MAC
-                    settings.btPairedMac[0] = '\0';
+                    // Clear any paired MAC (all six bytes: deviceIsPairedMac() checks every byte)
+                    memset(settings.btPairedMac, 0, sizeof(settings.btPairedMac));
+
+                    // Pairing runs Classic only. If the unit is set for SPP+BLE, reboot to start both radios.
+                    if (settings.btType != btActiveType)
+                    {
+                        recordSystemSettings();
+                        ESP.restart();
+                    }
 
                     // Restart radio
                     bluetoothBegin();

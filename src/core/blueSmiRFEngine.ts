@@ -240,6 +240,9 @@ export class BlueSMiRFEngine {
         '  ATC - Check for new firmware',
         '  ATD - Display the debug settings',
         '  ATF - Restore factory settings',
+        '  ATH - Disconnect Bluetooth clients (SPP and BLE)',
+        '  ATI - Display board, Bluetooth link and serial status',
+        '  ATK - Forget all bonded (paired) Bluetooth hosts',
         '  ATM - Display MAC address',
         '  ATP - Start pairing process',
         '  ATS - Display serial settings',
@@ -280,6 +283,29 @@ export class BlueSMiRFEngine {
 
     if (upper === 'ATD') {
       this.output(this.formatDebugSettings(), 'rx');
+      return;
+    }
+
+    if (upper === 'ATH') {
+      this.output('OK\r\n', 'rx');
+      this.output('Bluetooth clients disconnected (simulated).\r\n', 'system');
+      return;
+    }
+
+    if (upper === 'ATI') {
+      const types = ['SPP', 'BLE', 'Off', 'SPP+BLE'];
+      this.output([
+        `Firmware: esp32bt-bridge ${this.firmwareVersion} (ESP32 Arduino core 3.0.7)`,
+        'Board: SparkFun BlueSMiRF v2 (bluesmirf-v2), chip ESP32, Classic BT + BLE (simulated)',
+        `Bluetooth: ${types[this.settings.btType]} (AT-BluetoothType=${this.settings.btType})`,
+        `UART: ${this.settings.baudRate} baud, flow control ${this.settings.flowControl ? 'on' : 'off'}`,
+        'OK\r\n'
+      ].join('\r\n'), 'rx');
+      return;
+    }
+
+    if (upper === 'ATK') {
+      this.output('Removed 0 bonded Bluetooth device(s)\r\nOK\r\n', 'rx');
       return;
     }
 
@@ -432,12 +458,26 @@ export class BlueSMiRFEngine {
     }
     if (key === 'bluetoothtype') {
       const val = parseInt(value, 10);
-      if (val !== 0 && val !== 1 && val !== 2) return { success: false, error: 'Type must be 0 (SPP), 1 (BLE), or 2 (OFF)' };
+      if (![0, 1, 2, 3].includes(val)) return { success: false, error: 'Type must be 0 (SPP), 1 (BLE), 2 (OFF) or 3 (SPP+BLE)' };
       this.settings.btType = val as BluetoothRadioType;
       return { success: true };
     }
 
+    if (key === 'bluetoothpairingmode') {
+      const val = parseInt(value, 10);
+      if (val !== 0 && val !== 1) return { success: false, error: 'Pairing mode must be 0 (Just Works + PIN) or 1 (confirm with PAIR button)' };
+      this.settings.btPairingMode = val;
+      return { success: true };
+    }
+
     // Serial
+    if (key === 'uarttxpin' || key === 'uartrxpin' || key === 'ctspin' || key === 'rtspin') {
+      const val = parseInt(value, 10);
+      if (isNaN(val) || val < 0 || val > 255) return { success: false, error: 'Pin must be a GPIO number, 254 (none) or 255 (board default)' };
+      const field = ({ uarttxpin: 'uartTxPin', uartrxpin: 'uartRxPin', ctspin: 'ctsPin', rtspin: 'rtsPin' } as const)[key];
+      this.settings[field] = val;
+      return { success: true };
+    }
     if (key === 'flowcontrol') {
       const val = value === '1' || value.toLowerCase() === 'true';
       this.settings.flowControl = val;
@@ -485,8 +525,8 @@ export class BlueSMiRFEngine {
     }
     if (key === 'serialspeed' || key === 'baudrate') {
       const val = parseInt(value, 10);
-      if (!SUPPORTED_BAUD_RATES.includes(val as any)) {
-        return { success: false, error: `Invalid baud rate. Supported: ${SUPPORTED_BAUD_RATES.join(', ')}` };
+      if (isNaN(val) || val < 300 || val > 5000000) {
+        return { success: false, error: 'Invalid baud rate. Supported: 300 to 5000000' };
       }
       this.settings.baudRate = val;
       return { success: true };
@@ -562,6 +602,11 @@ export class BlueSMiRFEngine {
       bluetoothrxsize: this.settings.btRxSize,
       bluetoothtxsize: this.settings.btTxSize,
       bluetoothtype: this.settings.btType,
+      bluetoothpairingmode: this.settings.btPairingMode,
+      uarttxpin: this.settings.uartTxPin,
+      uartrxpin: this.settings.uartRxPin,
+      ctspin: this.settings.ctsPin,
+      rtspin: this.settings.rtsPin,
 
       flowcontrol: this.settings.flowControl ? '1' : '0',
       invertcts: this.settings.invertCts ? '1' : '0',
@@ -606,7 +651,8 @@ export class BlueSMiRFEngine {
       `BluetoothPin: "${this.settings.btPin}"`,
       `BluetoothRxSize: ${this.settings.btRxSize}`,
       `BluetoothTxSize: ${this.settings.btTxSize}`,
-      `BluetoothType: ${this.settings.btType} (${['SPP (Serial Port Profile)', 'BLE (Low Energy)', 'OFF'][this.settings.btType]})`,
+      `BluetoothPairingMode: ${this.settings.btPairingMode}`,
+      `BluetoothType: ${this.settings.btType} (${['SPP (Serial Port Profile)', 'BLE (Low Energy)', 'OFF', 'SPP + BLE'][this.settings.btType]})`,
       'OK\r\n'
     ].join('\r\n');
   }

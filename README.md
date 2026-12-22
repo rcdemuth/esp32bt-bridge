@@ -1,3 +1,54 @@
+esp32bt-bridge
+===========================================================
+
+A serial <-> Bluetooth bridge for ESP32 boards, based on the [SparkFun BlueSMiRF v2](https://www.sparkfun.com/sparkfun-bluesmirf-v2.html)
+firmware with the Bluetooth stack of [SparkFun RTK Everywhere](https://github.com/sparkfun/SparkFun_RTK_Everywhere_Firmware) v3.5.
+
+* **Bluetooth:** Classic SPP, BLE (Nordic UART Service), or both at once. ESP32 Arduino core 3.0.7.
+  See [docs/BLUETOOTH.md](docs/BLUETOOTH.md).
+* **Boards:** SparkFun BlueSMiRF v2 (primary), ESP32 DevKit, ESP32-S3, ESP32-C3, ESP32-C6 (the last three are BLE
+  only). Pins in one table, overridable at runtime. See [docs/BOARDS.md](docs/BOARDS.md).
+* **Same AT command interface** as the BlueSMiRF (`$$$`, `AT?`, `AT-Param=value`, ...), plus `ATH` (disconnect),
+  `ATI` (status) and `ATK` (forget bonds).
+* **Firmware updates** over WiFi (`ATU`) from this repository's [GitHub Releases](https://github.com/rcdemuth/esp32bt-bridge/releases).
+
+| Doc | Contents |
+|---|---|
+| [docs/BLUETOOTH.md](docs/BLUETOOTH.md) | Old vs new Bluetooth stack, design choices, modes, flow control, throughput |
+| [docs/BOARDS.md](docs/BOARDS.md) | Pin maps per board and their sources, runtime pin settings, adding a board |
+| [docs/UPSTREAMS.md](docs/UPSTREAMS.md) | Source and version of every part |
+| [docs/TESTING.md](docs/TESTING.md) | What CI checks, on-hardware checklist, making a release |
+| [CHANGELOG.md](CHANGELOG.md) | What changed |
+
+## Build
+
+One command, on Linux/macOS/WSL or in a GitHub Codespace (the devcontainer installs everything):
+
+```
+./build.sh                    # SparkFun BlueSMiRF v2 -> build/bluesmirf-v2/
+./build.sh esp32c3-devkit     # one board: bluesmirf-v2 esp32-devkit esp32s3-devkit esp32c3-devkit esp32c6-devkit
+./build.sh all                # every board + test sketches + host tests
+./build.sh test               # host tests only
+```
+
+`build.sh` installs arduino-cli, the ESP32 core 3.0.7 and the pinned libraries on first use. Each board folder gets
+the app image (`esp32bt-bridge_<board>_vX.Y.bin`, for `ATU` or flashing at 0x10000), a full image to flash at 0x0
+(`..._FULL.bin`), the bootloader/partition files and `flash_args.txt` with the esptool offsets.
+`make flash PORT=/dev/ttyUSB0 TARGET=bluesmirf-v2` flashes over USB without erasing settings.
+
+Arduino IDE: open `Firmware/BlueSMiRF-v2/BlueSMiRF-v2.ino` with core 3.0.7, JC_Button 2.1.2 and ArduinoJson 7.4.2;
+for the BlueSMiRF choose "ESP32 Dev Module", Flash Size 8MB, PSRAM enabled, and copy
+`Firmware/BlueSMiRF_Partitions.csv` into the sketch folder as `partitions.csv`.
+
+## Releases
+
+Push a tag `vMAJOR.MINOR` (or run the "Release Firmware" workflow) to publish per-board binaries and the update
+manifest. Devices check `https://github.com/rcdemuth/esp32bt-bridge/releases/latest/download/esp32bt-bridge-ota.json`.
+
+---
+
+The rest of this README is SparkFun's original product description of the BlueSMiRF v2 hardware.
+
 SparkFun BlueSMiRF v2
 ===========================================================
 
@@ -38,7 +89,7 @@ This repo houses the [BlueSMiRF v2 Hookup Guide](https://docs.sparkfun.com/Spark
 - [SparkFun BlueSMiRF v2 - JST-GH Connector](https://www.sparkfun.com/sparkfun-bluesmirf-v2-jst.html)
 
 
-For compiled binaries of the firmware, please see [SparkFun BlueSMiRF ESP32 Firmware Binaries](https://github.com/sparkfun/SparkFun_BlueSMiRF-v2_Binaries).
+Compiled binaries of this fork are on the [esp32bt-bridge Releases page](https://github.com/rcdemuth/esp32bt-bridge/releases). (SparkFun's own binaries: [SparkFun BlueSMiRF ESP32 Firmware Binaries](https://github.com/sparkfun/SparkFun_BlueSMiRF-v2_Binaries).)
 
 
 

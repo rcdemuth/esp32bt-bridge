@@ -19,6 +19,7 @@ enum
     TYPE_U16,
     TYPE_U32,
     TYPE_MAC,
+    TYPE_PIN, // uint8_t GPIO: 0-253, PIN_SETTING_NONE (254) = unused, PIN_SETTING_DEFAULT (255) = board default
 };
 
 typedef bool (*COMMAND_ROUTINE)(const char *commandString);
@@ -45,9 +46,11 @@ const COMMAND_ENTRY commands[] = {
     {'B', 1, 0, 0, 4, 0, TYPE_STRING, valString, "BluetoothPin", &tempSettings.btPin},
     {'B', 0, 0, 0, 1, 0, TYPE_U8, valInt, "BluetoothReadTaskCore", &tempSettings.btReadTaskCore},
     {'B', 0, 0, 0, 3, 0, TYPE_U8, valInt, "BluetoothReadTaskPriority", &tempSettings.btReadTaskPriority},
-    {'B', 1, 0, 1024, 1024 * 1000, 0, TYPE_U16, valInt, "BluetoothRxSize", &tempSettings.btRxSize}, // Arbitrary 1MB max
-    {'B', 1, 0, 1024, 1024 * 1000, 0, TYPE_U16, valInt, "BluetoothTxSize", &tempSettings.btTxSize}, // Arbitrary 1MB max
-    {'B', 1, 0, 0, 1, 0, TYPE_U8, valInt, "BluetoothType", &tempSettings.btType},
+    {'B', 1, 0, 0, BT_PAIRING_MAX, 0, TYPE_U8, valInt, "BluetoothPairingMode", &tempSettings.btPairingMode},
+    {'B', 1, 0, 1024, 65535, 0, TYPE_U16, valInt, "BluetoothRxSize", &tempSettings.btRxSize}, // Stored as 16 bits
+    {'B', 1, 0, 1024, 65535, 0, TYPE_U16, valInt, "BluetoothTxSize", &tempSettings.btTxSize}, // Stored as 16 bits
+    {'B', 1, 0, 0, BLUETOOTH_RADIO_MAX, 0, TYPE_U8, valBtType, "BluetoothType", &tempSettings.btType},
+    {'B', 0, 0, 10, 5000, 0, TYPE_U16, valInt, "BleWriteTimeoutMs", &tempSettings.bleWriteTimeoutMs},
     {'B', 0, 0, 0, 3, 0, TYPE_U8, valInt, "BluetoothWriteTaskPriority", &tempSettings.btWriteTaskPriority},
     {'B', 0, 0, 0, 1, 0, TYPE_U8, valInt, "BluetoothWriteTaskCore", &tempSettings.btWriteTaskCore},
 
@@ -56,19 +59,27 @@ const COMMAND_ENTRY commands[] = {
     {'S', 1, 0, 0, 1, 0, TYPE_BOOL, valInt, "FlowControl", &tempSettings.flowControl},
     {'S', 1, 0, 0, 1, 0, TYPE_BOOL, valInt, "InvertCts", &tempSettings.invertCts},
     {'S', 1, 0, 0, 1, 0, TYPE_BOOL, valInt, "InvertRts", &tempSettings.invertRts},
-    {'S', 1, 0, 1, 99, 0, TYPE_U8, valInt, "RtsStopSendingPercent", &tempSettings.rtsStopSendingPercent},
+    {'S', 1, 0, 1, 99, 0, TYPE_U16, valInt, "RtsStopSendingPercent", &tempSettings.rtsStopSendingPercent},
     {'S', 1, 0, 1, 99, 0, TYPE_U8, valInt, "RtsStartSendingPercent", &tempSettings.rtsStartSendingPercent},
     {'S', 1, 0, 1024, 1024 * 1000, 0, TYPE_U32, valInt, "SerialReceiveBufferSize", &tempSettings.serialReceiveBufferSize}, // Arbitrary 1MB max
     {'S', 1, 0, 1024, 1024 * 1000, 0, TYPE_U32, valInt, "SerialTransmitBufferSize", &tempSettings.serialTransmitBufferSize}, // Arbitrary 1MB max
     {'S', 1, 0, 0, 0, 0, TYPE_SPEED_SERIAL, valSpeedSerial, "SerialSpeed", &tempSettings.baudRate},
     {'S', 1, 0, 0, 1000, 0, TYPE_U16, valInt, "PartialFrameTimeoutMs",
      &tempSettings.serialPartialFrameTimeoutMs}, // Arbitrary 1s max
+    {'S', 1, 0, 0, 1, 0, TYPE_PIN, valOutputPin, "UartTxPin", &tempSettings.uartTxPin},
+    {'S', 1, 0, 0, 0, 0, TYPE_PIN, valInputPin, "UartRxPin", &tempSettings.uartRxPin},
+    {'S', 1, 0, 0, 0, 0, TYPE_PIN, valInputPin, "CtsPin", &tempSettings.ctsPin},
+    {'S', 1, 0, 0, 1, 0, TYPE_PIN, valOutputPin, "RtsPin", &tempSettings.rtsPin},
 
     /*System parameters
      Ltr, Display, reset, min, max, digits,    type,         validation,     name, setting addr */
     {'Y', 1, 0, ' ', '~', 0, TYPE_CHAR, valChar, "EscapeCharacter", &tempSettings.escapeCharacter},
     {'Y', 1, 0, 0, 255, 0, TYPE_U8, valInt, "EscapeCharacterCount", &tempSettings.maxEscapeCharacters},
     {'Y', 1, 0, 0, 255, 0, TYPE_U8, valInt, "LedStyle", &tempSettings.ledStyle},
+    {'Y', 1, 0, 0, 1, 0, TYPE_PIN, valOutputPin, "StatusLedPin", &tempSettings.statusLedPin},
+    {'Y', 1, 0, 0, 1, 0, TYPE_PIN, valOutputPin, "ConnectLedPin", &tempSettings.connectLedPin},
+    {'Y', 1, 0, 0, 1, 0, TYPE_PIN, valOutputPin, "RgbLedPin", &tempSettings.rgbLedPin},
+    {'Y', 1, 0, 0, 0, 0, TYPE_PIN, valInputPin, "PairButtonPin", &tempSettings.pairButtonPin},
     {'Y', 1, 0, 0, 65000, 0, TYPE_U16, valInt, "MaxCommandTimeMs",
      &tempSettings.maxCommandTime_ms},                                                             // Arbitrary 65s max
     {'Y', 1, 0, 0, 20000, 0, TYPE_U16, valInt, "MinEscapeTimeMs", &tempSettings.minEscapeTime_ms}, // Arbitrary 20s max
@@ -122,6 +133,9 @@ bool commandAT(const char *commandString)
 #endif
             systemPrintln("  ATD - Display debug settings"); // User settings
             systemPrintln("  ATF - Restore factory settings");
+            systemPrintln("  ATH - Disconnect Bluetooth clients (SPP and BLE)");
+            systemPrintln("  ATI - Display board, Bluetooth link and serial status");
+            systemPrintln("  ATK - Forget all bonded (paired) Bluetooth hosts");
             systemPrintln("  ATM - Display MAC address");
             systemPrintln("  ATP - Start pairing process");
             systemPrintln("  ATS - Display serial settings"); // User settings
@@ -156,43 +170,27 @@ bool commandAT(const char *commandString)
             systemPrintln("Factory defaults applied");
             return true;
 
+        case ('H'): // ATH - Hang up: drop Bluetooth clients after the OK has been sent
+            btDisconnectRequest = true;
+            return true;
+
+        case ('I'): // ATI - Information
+            printSystemInfo();
+            return true;
+
+        case ('K'): // ATK - Forget bonded hosts
+            bluetoothForgetPairings();
+            return true;
+
         case ('M'): // ATM - Display MAC
             systemPrintf("%s", stringMac(btMACAddress));
             return true;
 
         case ('P'): // ATP - Start Pairing Process
-        {
-            //You can't pair if radio is off or in BLE mode
-            if (settings.btType == BLUETOOTH_RADIO_OFF)
-                return (true);
-            else if (settings.btType == BLUETOOTH_RADIO_BLE)
-            {
-                systemPrintln("Pairing not supported in BLE mode.");
-                return (true);
-            }
-
             if (settings.debugBluetooth == true)
                 systemPrintln("Command initiated pairing");
-
-            if (bluetoothConnected() == true)
-            {
-                // We can't initiate a discovery after the Bluetooth stack has connected
-                // See issue: https://github.com/espressif/arduino-esp32/issues/8448
-                // Workaround is to set flag and reset
-
-                if (settings.debugBluetooth == true)
-                {
-                    systemPrintln("Reset for pairing work around");
-                    delay(50); // Allow print to finish
-                }
-                settings.btPairOnStartup = true;
-                recordSystemSettings();
-                ESP.restart();
-            }
-
-            bluetoothBeginPairing();
+            bluetoothRequestPairing();
             return true;
-        }
 
         case ('U'): // ATU - Update firmware
 #ifndef COMPILE_WIFI
@@ -224,6 +222,8 @@ bool commandAT(const char *commandString)
         case ('X'): // ATX - Exit command mode
             wifiStop();
             btPrintEchoExit = true; // Force exit command mode
+            if (uartSettingsDiffer(&tempSettings))
+                uartReconfigureRequest = true; // New baud rate / pins take effect now that command mode is done
             settings = tempSettings; // Apply user's modifications
 
             ledStatusOff();
@@ -437,13 +437,55 @@ bool valString(void *value, uint32_t valMin, uint32_t valMax)
 }
 
 // Validate the SerialSpeed value
+// The original list (2400 ... 921600) is still accepted; any rate from 300 to 5,000,000 baud (the ESP32 UART range)
+// is now allowed too. See docs/BLUETOOTH.md for the rates Bluetooth can sustain.
 bool valSpeedSerial(void *value, uint32_t valMin, uint32_t valMax)
 {
     uint32_t settingValue = *(uint32_t *)value;
 
-    return ((settingValue == 2400) || (settingValue == 4800) || (settingValue == 9600) || (settingValue == 14400) ||
-            (settingValue == 19200) || (settingValue == 38400) || (settingValue == 57600) || (settingValue == 115200) ||
-            (settingValue == 115200 * 2) || (settingValue == 115200 * 4) || (settingValue == 115200 * 8));
+    return ((settingValue >= 300) && (settingValue <= 5000000));
+}
+
+// Validate AT-BluetoothType: SPP and SPP+BLE need Classic Bluetooth (original ESP32 only)
+bool valBtType(void *value, uint32_t valMin, uint32_t valMax)
+{
+    uint32_t settingValue = *(uint32_t *)value;
+    if (settingValue > BLUETOOTH_RADIO_MAX)
+        return false;
+#if !BRIDGE_HAS_CLASSIC_BT
+    if ((settingValue == BLUETOOTH_RADIO_SPP) || (settingValue == BLUETOOTH_RADIO_SPP_AND_BLE))
+    {
+        systemPrintf("The %s has no Classic Bluetooth (SPP). Use 1 (BLE) or 2 (off).\r\n",
+                     bridge::chipName(board.chip));
+        return false;
+    }
+#endif
+    return true;
+}
+
+// Validate a pin setting. valMax = 1 means the pin must be able to drive an output.
+bool valPin(uint32_t pin, bool output)
+{
+    if ((pin == PIN_SETTING_DEFAULT) || (pin == PIN_SETTING_NONE))
+        return true;
+    if (pin > 253)
+        return false;
+    if (board.pinsFixed)
+    {
+        systemPrintf("Pins are fixed on the %s\r\n", board.name);
+        return false;
+    }
+    return output ? bridge::chipPinCanOutput(board.chip, pin) : bridge::chipPinUsable(board.chip, pin);
+}
+
+bool valOutputPin(void *value, uint32_t valMin, uint32_t valMax)
+{
+    return valPin(*(uint32_t *)value, true);
+}
+
+bool valInputPin(void *value, uint32_t valMin, uint32_t valMax)
+{
+    return valPin(*(uint32_t *)value, false);
 }
 
 // Validate a MAC address entry
@@ -524,6 +566,15 @@ void commandDisplay(const COMMAND_ENTRY *command)
     case TYPE_U32:
         systemPrint(*(uint32_t *)(command->setting));
         break;
+    case TYPE_PIN: {
+        uint8_t pin = *(uint8_t *)(command->setting);
+        systemPrint(pin);
+        if (pin == PIN_SETTING_DEFAULT)
+            systemPrint(" (board default)");
+        else if (pin == PIN_SETTING_NONE)
+            systemPrint(" (not used)");
+    }
+    break;
     case TYPE_MAC: {
         bool deviceIsPaired = false;
 
@@ -686,6 +737,7 @@ bool commandSetOrDisplayValue(const COMMAND_ENTRY *command, const char *buffer)
                 *(uint32_t *)(command->setting) = settingValue;
             break;
         case TYPE_U8:
+        case TYPE_PIN:
             valid = command->validate((void *)&settingValue, command->minValue, command->maxValue);
             if (valid)
                 *(uint8_t *)(command->setting) = (uint8_t)settingValue;

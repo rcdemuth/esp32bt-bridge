@@ -1,116 +1,108 @@
 name: Release Firmware
 
+# Publishes a GitHub Release with one firmware image per board, merged full-flash images, SHA256SUMS and the
+# firmware update manifest (esp32bt-bridge-ota.json). Devices running this firmware update from
+#   https://github.com/<this repo>/releases/latest/download/esp32bt-bridge-ota.json
+# (latest = newest non-draft, non-prerelease release).
+#
+# Trigger: push a tag vMAJOR.MINOR (e.g. git tag v2.0 && git push origin v2.0), or run manually.
+# A manual run with draft=true builds everything and uploads a draft release that devices cannot see.
+
 on:
   push:
-    tags:
-      - 'v*'
+    tags: ["v*"]
   workflow_dispatch:
     inputs:
       tag_name:
-        description: 'Release Tag (e.g. v1.1.0)'
-        required: false
-        default: 'v1.1.0'
-      prerelease:
-        description: 'Mark as Pre-release'
-        type: boolean
-        default: false
+        description: "Release tag (vMAJOR.MINOR, e.g. v2.0). Created on the selected branch if it does not exist."
+        required: true
+        default: "v2.0"
       draft:
-        description: 'Create as Draft Release'
+        description: "Create as a draft (not visible to devices until published)"
+        type: boolean
+        default: true
+      prerelease:
+        description: "Mark as pre-release (not offered to devices)"
         type: boolean
         default: false
 
 permissions:
   contents: write
 
+env:
+  ESP32_CORE_VERSION: "3.0.7" # Keep in sync with build.sh
+
 jobs:
-  build-and-release:
-    name: Build & Release ESP32 Firmware
+  release:
+    name: Build and publish
     runs-on: ubuntu-latest
-
     steps:
-      - name: Checkout Repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - name: Determine Version and Tag
-        id: vars
+      - name: Version from tag
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -n "${{ github.event.inputs.tag_name }}" ]; then
-            TAG="${{ github.event.inputs.tag_name }}"
-          elif [ -n "${{ github.ref_name }}" ]; then
-            TAG="${{ github.ref_name }}"
-          else
-            TAG="v1.1.0"
+          TAG="${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tag_name || github.ref_name }}"
+          if [[ ! "$TAG" =~ ^v([0-9]+)\.([0-9]+) ]]; then
+            echo "Tag '$TAG' is not vMAJOR.MINOR"; exit 1
           fi
-          echo "TAG=$TAG" >> $GITHUB_ENV
-          echo "TAG=$TAG" >> $GITHUB_OUTPUT
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
+          echo "FIRMWARE_VERSION_MAJOR=$((10#${BASH_REMATCH[1]}))" >> "$GITHUB_ENV"
+          echo "FIRMWARE_VERSION_MINOR=$((10#${BASH_REMATCH[2]}))" >> "$GITHUB_ENV"
 
-          # Extract numerical version components (e.g. v1.2 -> MAJOR=1, MINOR=2)
-          CLEAN_VER="${TAG#v}"
-          MAJOR=$(echo "$CLEAN_VER" | cut -d. -f1)
-          MINOR=$(echo "$CLEAN_VER" | cut -d. -f2)
-          MAJOR=${MAJOR:-1}
-          MINOR=${MINOR:-1}
-          echo "FIRMWARE_VERSION_MAJOR=$MAJOR" >> $GITHUB_ENV
-          echo "FIRMWARE_VERSION_MINOR=$MINOR" >> $GITHUB_ENV
-          echo "Building firmware for version $MAJOR.$MINOR with tag $TAG"
+      - name: Cache ESP32 core and libraries
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.arduino15
+            ~/Arduino/libraries
+          key: arduino-esp32-${{ env.ESP32_CORE_VERSION }}-${{ hashFiles('build.sh') }}
 
       - name: Setup Arduino CLI
         uses: arduino/setup-arduino-cli@v2
-
-      - name: Initialize Arduino CLI configuration
-        run: |
-          arduino-cli config init --additional-urls "https://raw.githubusercontent.com/espressif/arduino-esp32/gh-pages/package_esp32_index.json"
-          arduino-cli core update-index
-
-      - name: Install ESP32 Platform Core
-        run: |
-          arduino-cli core install esp32:esp32@2.0.11
-
-      - name: Install Required Arduino Libraries
-        run: |
-          arduino-cli lib install JC_Button@2.1.2
-          arduino-cli lib install ESP32_BleSerial@1.0.4
-          arduino-cli lib install "ESP32-OTA-Pull"@1.0.0
-
-      - name: Copy Custom Partition Table
-        run: |
-          cp Firmware/BlueSMiRF_Partitions.csv /home/runner/.arduino15/packages/esp32/hardware/esp32/2.0.11/tools/partitions/BlueSMiRF_Partitions.csv
-
-      - name: Compile Firmware Sketch
-        run: |
-          arduino-cli compile --fqbn "esp32:esp32:esp32:DebugLevel=none,PSRAM=enabled" ./Firmware/BlueSMiRF-v2/BlueSMiRF-v2.ino \
-            --build-property build.partitions=BlueSMiRF_Partitions \
-            --build-property upload.maximum_size=3145728 \
-            --build-property "compiler.cpp.extra_flags=\"-DFIRMWARE_VERSION_MAJOR=${FIRMWARE_VERSION_MAJOR}\" \"-DFIRMWARE_VERSION_MINOR=${FIRMWARE_VERSION_MINOR}\"" \
-            --export-binaries
-
-      - name: Organize Release Binaries & Checksums
-        run: |
-          cd ./Firmware/BlueSMiRF-v2/build/esp32.esp32.esp32/
-          cp BlueSMiRF-v2.ino.bin "BlueSMiRF_Firmware_${TAG}.bin"
-          [ -f BlueSMiRF-v2.ino.bootloader.bin ] && cp BlueSMiRF-v2.ino.bootloader.bin "BlueSMiRF_Bootloader_${TAG}.bin"
-          [ -f BlueSMiRF-v2.ino.partitions.bin ] && cp BlueSMiRF-v2.ino.partitions.bin "BlueSMiRF_Partitions_${TAG}.bin"
-          sha256sum BlueSMiRF_*.bin > SHA256SUMS.txt
-          ls -la
-
-      - name: Upload Build Artifacts
-        uses: actions/upload-artifact@v4
         with:
-          name: BlueSMiRF-Firmware-${{ env.TAG }}
-          path: |
-            ./Firmware/BlueSMiRF-v2/build/esp32.esp32.esp32/BlueSMiRF_*.bin
-            ./Firmware/BlueSMiRF-v2/build/esp32.esp32.esp32/SHA256SUMS.txt
+          version: "1.6.1"
+
+      - name: Host tests
+        run: ./build.sh test
+
+      - name: Build every board
+        run: ./build.sh boards
+
+      - name: Collect release assets
+        run: |
+          mkdir -p release
+          ver="v${FIRMWARE_VERSION_MAJOR}.${FIRMWARE_VERSION_MINOR}"
+          images=()
+          for dir in build/*/; do
+            board="$(basename "$dir")"
+            [[ -f "$dir/esp32bt-bridge_${board}_${ver}.bin" ]] || continue
+            cp "$dir/esp32bt-bridge_${board}_${ver}.bin" "$dir/esp32bt-bridge_${board}_${ver}_FULL.bin" release/
+            images+=("${board}=release/esp32bt-bridge_${board}_${ver}.bin")
+          done
+          python3 tools/make_ota_manifest.py --repo "${{ github.repository }}" --tag "$TAG" \
+            --out release/esp32bt-bridge-ota.json "${images[@]}"
+          (cd release && sha256sum *.bin > SHA256SUMS.txt)
+          cat release/esp32bt-bridge-ota.json
+          ls -l release
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: esp32bt-bridge-release-${{ env.TAG }}
+          path: release/
 
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ env.TAG }}
-          name: "SparkFun BlueSMiRF v2 Firmware ${{ env.TAG }}"
-          draft: ${{ github.event.inputs.draft || false }}
-          prerelease: ${{ github.event.inputs.prerelease || false }}
-          generate_release_notes: true
-          files: |
-            ./Firmware/BlueSMiRF-v2/build/esp32.esp32.esp32/BlueSMiRF_*.bin
-            ./Firmware/BlueSMiRF-v2/build/esp32.esp32.esp32/SHA256SUMS.txt
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          flags=(--title "esp32bt-bridge ${TAG}" --generate-notes --target "${GITHUB_SHA}")
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            [[ "${{ github.event.inputs.draft }}" == "true" ]] && flags+=(--draft)
+            [[ "${{ github.event.inputs.prerelease }}" == "true" ]] && flags+=(--prerelease)
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG exists: replacing its assets"
+            gh release upload "$TAG" release/* --clobber
+          else
+            gh release create "$TAG" "${flags[@]}" release/*
+          fi

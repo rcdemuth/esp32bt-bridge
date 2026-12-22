@@ -1,3 +1,36 @@
+// Dev kits have one addressable RGB LED instead of two plain LEDs: CONNECT = blue, STATUS = green.
+// LED functions only set these levels; ledUpdate() pushes changes to the LED (so serial tasks never wait on it).
+volatile uint8_t rgbConnectLevel = 0;
+volatile uint8_t rgbStatusLevel = 0;
+volatile bool rgbDirty = true;
+const uint8_t rgbMaxBrightness = 40; // Of 255. Dev kit RGB LEDs are very bright.
+
+void rgbSetConnect(uint8_t level)
+{
+    if (rgbConnectLevel != level)
+    {
+        rgbConnectLevel = level;
+        rgbDirty = true;
+    }
+}
+
+void rgbSetStatus(uint8_t level)
+{
+    if (rgbStatusLevel != level)
+    {
+        rgbStatusLevel = level;
+        rgbDirty = true;
+    }
+}
+
+void rgbRefresh()
+{
+    if ((pin_rgbLED == PIN_UNDEFINED) || (rgbDirty == false))
+        return;
+    rgbDirty = false;
+    rgbLedWrite(pin_rgbLED, 0, (rgbStatusLevel * rgbMaxBrightness) / 255, (rgbConnectLevel * rgbMaxBrightness) / 255);
+}
+
 void ledBegin()
 {
     if (pin_connectLED != PIN_UNDEFINED)
@@ -18,7 +51,7 @@ void ledBegin()
                                 nullptr,          // Task input parameter
                                 1,                // Priority 0 = lowest, 3 = highest
                                 &ledTaskHandle,   // Task handle
-                                1);               // Core where task should run, 0=core, 1=Arduino
+                                taskCore(1));     // Core where task should run, 0=core, 1=Arduino
 }
 
 // The status (red) and connect (green) LEDs are lit based on the bluetoothState
@@ -130,6 +163,7 @@ void ledUpdate(void *e)
             systemPrintf("Unknown LED state: %d", ledState); // We should not be here
             delay(100);                                      // Limit print output
         }
+        rgbRefresh();
         feedWdt();
         taskYIELD();
     }
@@ -221,12 +255,15 @@ void ledRxOff()
 
 bool isConnectOn()
 {
+    if (pin_rgbLED != PIN_UNDEFINED)
+        return (rgbConnectLevel > 0);
     if (pin_connectLED == PIN_UNDEFINED)
         return (LOW);
     return (digitalRead(pin_connectLED));
 }
 void ledConnectOn()
 {
+    rgbSetConnect(255);
     if (pin_connectLED != PIN_UNDEFINED)
     {
         pinMode(pin_connectLED, OUTPUT); // Reconfig pin, post analog write
@@ -235,6 +272,7 @@ void ledConnectOn()
 }
 void ledConnectOff()
 {
+    rgbSetConnect(0);
     if (pin_connectLED != PIN_UNDEFINED)
     {
         pinMode(pin_connectLED, OUTPUT); // Reconfig pin, post analog write
@@ -243,6 +281,7 @@ void ledConnectOff()
 }
 void ledConnectBlink()
 {
+    rgbSetConnect(rgbConnectLevel ? 0 : 255);
     if (pin_connectLED != PIN_UNDEFINED)
     {
         pinMode(pin_connectLED, OUTPUT); // Reconfig pin, post analog write
@@ -274,18 +313,22 @@ void ledConnectFade()
         connectFadeAmount *= -1; // Switch directions
     }
 
+    rgbSetConnect(connectLedBrightness);
     if (pin_connectLED != PIN_UNDEFINED)
         analogWrite(pin_connectLED, connectLedBrightness);
 }
 
 bool isStatusOn()
 {
+    if (pin_rgbLED != PIN_UNDEFINED)
+        return (rgbStatusLevel > 0);
     if (pin_statusLED == PIN_UNDEFINED)
         return (LOW);
     return (digitalRead(pin_statusLED));
 }
 void ledStatusOn()
 {
+    rgbSetStatus(255);
     if (pin_statusLED != PIN_UNDEFINED)
     {
         pinMode(pin_statusLED, OUTPUT); // Reconfig pin, post analog write
@@ -294,6 +337,7 @@ void ledStatusOn()
 }
 void ledStatusOff()
 {
+    rgbSetStatus(0);
     if (pin_statusLED != PIN_UNDEFINED)
     {
         pinMode(pin_statusLED, OUTPUT); // Reconfig pin, post analog write
@@ -302,6 +346,7 @@ void ledStatusOff()
 }
 void ledStatusBlink()
 {
+    rgbSetStatus(rgbStatusLevel ? 0 : 255);
     if (pin_statusLED != PIN_UNDEFINED)
     {
         pinMode(pin_statusLED, OUTPUT); // Reconfig pin, post analog write
@@ -333,6 +378,7 @@ void ledStatusFade()
         statusFadeAmount *= -1; // Switch directions
     }
 
+    rgbSetStatus(statusLedBrightness);
     if (pin_statusLED != PIN_UNDEFINED)
         analogWrite(pin_statusLED, statusLedBrightness);
 }

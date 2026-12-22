@@ -266,3 +266,11 @@ Icon
 # Files that might appear on external disk
 .Spotlight-V100
 .Trashes
+
+#################
+## esp32bt-bridge build.sh outputs
+#################
+/build/
+/.build-cache/
+/.tools/
+/Firmware/BlueSMiRF-v2/partitions.csv

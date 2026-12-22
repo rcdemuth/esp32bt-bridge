@@ -3,7 +3,7 @@ int systemAvailable()
 {
     if (printEndpoint == PRINT_ENDPOINT_BLUETOOTH || printEndpoint == PRINT_ENDPOINT_ALL)
         return (bluetoothDataAvailable());
-    return (Serial.available());
+    return (SerialBridge.available());
 }
 
 // If we are printing to all endpoints, BT gets priority
@@ -11,7 +11,7 @@ int systemRead()
 {
     if (printEndpoint == PRINT_ENDPOINT_BLUETOOTH || printEndpoint == PRINT_ENDPOINT_ALL)
         return (bluetoothRead());
-    return (Serial.read());
+    return (SerialBridge.read());
 }
 
 // Enable printfs to various endpoints
@@ -44,7 +44,7 @@ void systemWrite(const uint8_t *buffer, uint16_t length)
     if (serialTransmitBuffer == nullptr)
     {
         // Print direct to serial port, don't use systemPrint
-        Serial.println("serialTransmitBuffer not malloc'd");
+        SerialBridge.println("serialTransmitBuffer not malloc'd");
         return;
     }
 
@@ -105,37 +105,75 @@ void systemPrintln()
 }
 
 // Begin the Preferences library and load the current settings in RAM from NVM
+// NVM written by SparkFun BlueSMiRF-v2 v1.x (SettingsV1 layout) is migrated, so an update keeps the user's settings.
 void loadSettings()
 {
-    Settings tempSettings;
-
     systemSettings.begin("settings"); // Start the preferences library, working within a namespace called settings
 
-    if (systemSettings.getBytesLength("settingsStruct") == 0) // Check if the NVM is blank
+    size_t storedLength = systemSettings.getBytesLength("settingsStruct");
+
+    if (storedLength == 0) // Check if the NVM is blank
     {
         // Use the default constructors for settings
         recordSystemSettings();
     }
+    else if (storedLength == sizeof(Settings))
+    {
+        Settings *stored = new Settings;
+        systemSettings.getBytes("settingsStruct", stored, sizeof(Settings)); // Load NVM into a temporary struct
+        settings = *stored;                                                  // Copy settings into global
+        delete stored;
+    }
+    else if (storedLength == sizeof(SettingsV1))
+    {
+        SettingsV1 *old = new SettingsV1;
+        systemSettings.getBytes("settingsStruct", old, sizeof(SettingsV1));
+        migrateSettingsV1(old, &settings);
+        delete old;
+        recordSystemSettings();
+
+        // We can't use systemPrints here because we haven't malloc'd the buffers yet
+        SerialBridge.println("Settings migrated from firmware v1.x");
+    }
     else
     {
-        systemSettings.getBytes("settingsStruct", &tempSettings,
-                                sizeof(Settings)); // Load NVM into the tempSettings struct
+        // Use the default constructors for settings
+        recordSystemSettings();
 
-        if (systemSettings.getBytesLength("settingsStruct") != sizeof(Settings))
-        {
-            // Use the default constructors for settings
-            recordSystemSettings();
-
-            // We can't use systemPrints here because we haven't malloc'd the buffers yet
-            Serial.printf("NVM was incorrect length! Sizeof(Settings): %d systemSettings.getBytesLength: %d. Settings "
-                          "are now default\r\n",
-                          sizeof(Settings), systemSettings.getBytesLength("settingsStruct"));
-        }
-        else
-        {
-            settings = tempSettings; // Copy settings into global
-        }
+        // We can't use systemPrints here because we haven't malloc'd the buffers yet
+        SerialBridge.printf("NVM was incorrect length! Sizeof(Settings): %d systemSettings.getBytesLength: %d. Settings "
+                            "are now default\r\n",
+                            sizeof(Settings), storedLength);
     }
+}
+
+// Single-core chips (ESP32-C3/C6) only have core 0
+BaseType_t taskCore(uint8_t requestedCore)
+{
+#if CONFIG_FREERTOS_UNICORE
+    return 0;
+#else
+    return (requestedCore > 1) ? 1 : requestedCore;
+#endif
+}
+
+// Allocator used by the RTK Everywhere BluetoothSerial copy (src/BluetoothSerial): prefer PSRAM, else internal RAM.
+// RTK Everywhere provides these in System.ino; the names are kept so the library copy stays unmodified.
+void *rtkMalloc(size_t sizeInBytes, const char *text)
+{
+    void *data = nullptr;
+    if (ESP.getPsramSize() > 0)
+        data = heap_caps_malloc(sizeInBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (data == nullptr)
+        data = heap_caps_malloc(sizeInBytes, MALLOC_CAP_8BIT);
+    if ((data == nullptr) && (settings.debugBluetooth == true))
+        SerialBridge.printf("Failed to allocate %d bytes for %s\r\n", sizeInBytes, text);
+    return data;
+}
+
+void rtkFree(void *data, const char *text)
+{
+    free(data);
 }
 
 void recordSystemSettings()
@@ -178,9 +216,9 @@ InputResponse getString(char *userString, uint8_t stringSize)
         delay(1); // Yield to processor
 
         // Get the next input character
-        while (Serial.available() > 0)
+        while (SerialBridge.available() > 0)
         {
-            byte incoming = Serial.read();
+            byte incoming = SerialBridge.read();
 
             if ((incoming == '\r') || (incoming == '\n'))
             {
@@ -194,7 +232,7 @@ InputResponse getString(char *userString, uint8_t stringSize)
             }
             else
             {
-                Serial.write(incoming); // Echo
+                SerialBridge.write(incoming); // Echo
 
                 userString[spot++] = incoming;
                 if (spot == (stringSize - 1)) // Leave room for termination
@@ -303,7 +341,7 @@ double getDouble()
 void printUnknown(uint8_t unknownChoice)
 {
     systemPrint("Unknown choice: ");
-    Serial.write(unknownChoice);
+    SerialBridge.write(unknownChoice);
     systemPrintln();
 }
 
@@ -355,7 +393,7 @@ void systemFlush()
     if (bluetoothState == BT_CONNECTED)
     {
         if (settings.debugBluetooth == true)
-            Serial.println("Flushing Bluetooth characters");
+            SerialBridge.println("Flushing Bluetooth characters");
 
         // This pushes the data to the Bluetooth radio, but there
         // may be a time delay for the radio to complete sending it out.
@@ -374,13 +412,13 @@ void systemFlush()
 
     if (printEndpoint == PRINT_ENDPOINT_ALL)
     {
-        Serial.flush();
+        SerialBridge.flush();
         bluetoothFlush();
     }
     else if (printEndpoint == PRINT_ENDPOINT_BLUETOOTH)
         bluetoothFlush();
     else
-        Serial.flush();
+        SerialBridge.flush();
 }
 
 // If debug option is on, print available heap
@@ -417,13 +455,13 @@ void psramBegin()
     if (psramInit() == false)
     {
         if (settings.debugSerial == true)
-            Serial.println("PSRAM not detected");
+            SerialBridge.println("PSRAM not detected");
         return;
     }
 
     // Print direct to serial port, don't use systemPrint
     if (settings.debugSerial == true)
-        Serial.printf("PSRAM initialized. Available (bytes): %d\r\n", ESP.getFreePsram());
+        SerialBridge.printf("PSRAM initialized. Available (bytes): %d\r\n", ESP.getFreePsram());
 
     heap_caps_malloc_extmem_enable(settings.psramThreshold); // Use PSRAM for memory requests larger than X bytes
 }

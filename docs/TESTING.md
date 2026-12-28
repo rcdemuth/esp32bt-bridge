@@ -164,7 +164,7 @@ draft, `ATC` reports "no release manifest yet (HTTP 404)"; that already proves t
 * [ ] `AT-WiFiSSID=...`, `AT-WiFiPassword=...`, `ATC`: prints the manifest URL on
       `github.com/rcdemuth/esp32bt-bridge`, the current and available versions (no TLS error).
 * [ ] `ATU`: progress bar, "Firmware updated. Rebooting.", the unit boots the new version (`ATV`), settings kept.
-      This download goes through the redirect to the release-asset host, so both pinned roots are exercised.
+      This download goes through the redirect to the release-asset host, so the certificate check runs on both hosts.
 * [ ] A NimBLE image (`-nimble`) updates to the `-nimble` image of the new release, never to the Bluedroid one.
 * [ ] TLS failure path: build a test image with an untrusted root,
       `EXTRA_CPPFLAGS="-DOTA_TLS_SELFTEST" ./build.sh bluesmirf-v2`, flash it, `ATC`: expect "TLS certificate check

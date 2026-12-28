@@ -320,18 +320,21 @@ failures (handshake timeout, connection closed, out of memory) print "TLS connec
 not a certificate problem)" instead; nothing is installed either. The SHA-256 check from the manifest stays on top.
 mbedTLS in core 3.0.7 does not check certificate dates (`MBEDTLS_HAVE_TIME_DATE` off), so no clock sync is needed.
 
-Roots (checked with openssl and against the Mozilla store, certifi 2026.11.20, on 2026-12-22):
+Roots (checked with openssl and against the Mozilla store, certifi 2026.11.20, on 2026-12-28):
 
 | Root | Used by | Why pinned |
 |---|---|---|
-| USERTrust ECC Certification Authority | github.com (Sectigo DV E36 -> Sectigo Public Server Authentication Root E46, cross-signed by USERTrust ECC) | in use |
-| ISRG Root X1 | release-assets.githubusercontent.com, the current asset host (Let's Encrypt YR2 -> ISRG Root YR, cross-signed by X1); objects.githubusercontent.com (earlier asset host, same chain, still checked) | in use |
-| Sectigo Public Server Authentication Root E46, R46 | none today | GitHub's chain already passes through E46; if the cross-sign is dropped, the chain ends at E46 |
-| USERTrust RSA Certification Authority | none today | Sectigo's RSA sibling of the github.com root |
-| ISRG Root X2 | none today | Let's Encrypt's ECDSA root |
+| USERTrust ECC Certification Authority | none today (github.com until December 2026) | no longer in use; kept until GitHub's change has settled ([issue #6](https://github.com/rcdemuth/esp32bt-bridge/issues/6)) |
+| ISRG Root X1 | github.com (Let's Encrypt YE2 -> ISRG Root YE -> ISRG Root X2, cross-signed by X1); release-assets.githubusercontent.com, the current asset host (Let's Encrypt YR2 -> ISRG Root YR, cross-signed by X1); objects.githubusercontent.com (earlier asset host, same chain as release-assets, still checked) | in use |
+| ISRG Root X2 | none today | github.com's chain already passes through X2; if the cross-sign is dropped, the chain ends at X2 |
+| Sectigo Public Server Authentication Root E46, R46 | none today | Sectigo's newer ECDSA and RSA roots, in case GitHub moves back to Sectigo |
+| USERTrust RSA Certification Authority | none today (see below) | Sectigo's older RSA root, same reason |
 
-The four backups add about 6 KB of flash (all six about 9 KB). ISRG Root YR is not in the Mozilla store yet, so it is not pinned; the weekly
-check will report it if GitHub's chain starts ending there.
+github.com also has an RSA certificate (Sectigo DV R36 -> Root R46, cross-signed by USERTrust RSA). It is served only to
+clients that offer no ECDSA. The firmware's TLS client offers ECDSA, and GitHub picks the ECDSA certificate in that case.
+
+The four backups add about 6 KB of flash (all six about 9 KB). ISRG Root YE and YR are not in the Mozilla store yet, so they are not pinned; the weekly
+check will report it if GitHub's chain starts ending at one of them.
 
 **A unit in the field only gets new pins by updating.** If GitHub moves to a root that is not pinned before a unit
 updates, that unit needs one USB flash (TESTING.md). [`.github/workflows/check-github-certs.yml`](../.github/workflows/check-github-certs.yml)
